@@ -59,6 +59,9 @@ final class TypingUITests: XCTestCase {
         StubServer.executeReplies = [(422, ["detail": "Cannot run \(command)"])]
         XCTAssertThrowsError(try driver.execute(command))
 
+        StubServer.executeReplies = [StubServer.failure("Could not finish \(command)")]
+        XCTAssertThrowsError(try driver.execute(command))
+
         StubServer.assertionResult = false
         XCTAssertThrowsError(try driver.assert(command, maxRetries: 1, retryDelay: 0.1)) {
             XCTAssertFalse("\($0)".contains(self.marker))
@@ -85,7 +88,9 @@ final class TypingUITests: XCTestCase {
             (422, ["detail": "Cannot run \(secureText) for stub-api-key"]),
             // The log line about an unknown group names its type.
             (200, ["status": "success", "cache_hit": false, "commands": [
-                ["method": "POST", "url": "/actions", "data": ["actions": [["type": secureText, "actions": [Any]()]]]]
+                ["method": "POST", "url": "/actions", "data": ["actions": [["type": secureText, "actions": [Any]()]]]],
+                // So does the one about a command without data, with its endpoint.
+                ["method": "POST", "url": "/\(secureText)"]
             ]])
         ]
         try driver.execute("Look for \(secureText)")
@@ -98,6 +103,7 @@ final class TypingUITests: XCTestCase {
         XCTAssertTrue(written.contains("GPTDriver Execute: Look for <10 characters>"))
         XCTAssertTrue(written.contains { $0.contains("command=Look for <10 characters>") })
         XCTAssertTrue(written.contains { $0.contains("groupType=<10 characters>") })
+        XCTAssertTrue(written.contains { $0.contains("endpoint=/<10 characters>") })
         assertNothingContains([secureText, "stub-api-key"], in: written)
     }
 
