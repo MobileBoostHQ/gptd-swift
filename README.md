@@ -241,7 +241,7 @@ The text the SDK types is shown by its length, whatever `logCommandText` is:
 t =    21.40s GPTDriver Typing Text: <12 characters>⏎
 ```
 
-Text that comes back from the server, and log lines written after typing, are searched for what the session typed. This is best effort:
+Text that comes back from the server, and log lines and activity names written after typing, are searched for what the session typed, commands and assertions included. This is best effort:
 
 - One or two ordinary words are only replaced inside quotes. Otherwise typing "password" would make "Could not find the password field" unreadable. A password that is a plain word can therefore stay visible in a message that does not quote it.
 - One or two characters are never replaced on their own.

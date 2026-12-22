@@ -1102,9 +1102,10 @@ public class GptDriver {
         customURLSession.invalidateAndCancel()
     }
     
-    /// A command or assertion the way logs, activity names and errors show it.
+    /// A command or assertion the way logs, activity names and errors show it. It can repeat what
+    /// the session typed earlier, which is never shown.
     func loggable(_ commandText: String) -> String {
-        logCommandText ? commandText : TypedText.placeholder(count: commandText.count)
+        logCommandText ? redactor.redact(commandText) : TypedText.placeholder(count: commandText.count)
     }
 
     /// An error the way log lines show it. Its message can quote a command: the server's reason, or
