@@ -244,9 +244,12 @@ t =    21.40s GPTDriver Typing Text: <12 characters>⏎
 Text that comes back from the server, and log lines and activity names written after typing, are searched for what the session typed, commands and assertions included. This is best effort:
 
 - One or two ordinary words are only replaced inside quotes. Otherwise typing "password" would make "Could not find the password field" unreadable. A password that is a plain word can therefore stay visible in a message that does not quote it.
+- A number is not replaced inside a longer number: showing "51234567" as "5<4 characters>67" would say which digits were typed. A typed number therefore stays visible where other digits directly precede or follow it.
 - One or two characters are never replaced on their own.
+- A text that the message shortens, splits ("1234 5678" for "12345678") or encodes in another way than JSON, URL or HTML escaping (Base64, for example) is not recognised.
+- The latest 1,000 typed pieces are remembered. A message that repeats them so often that checking it would take long is replaced as a whole.
 
-XCTest records typing itself, in an activity ("Type '...' into ..."), in an attachment of a failing test and in the system log. While the SDK types, it hooks XCTest to hide the text there too. The hooks rely on XCTest internals. If an Xcode version changes them, typing still works, the text may be recorded again, and the test log shows a "GPTDriver Warning" activity.
+XCTest records typing itself, in an activity ("Type '...' into ..."), in an attachment of a failing test and in the system log. While the SDK types, it hooks XCTest to hide the text there too. The hooks rely on XCTest internals. If an Xcode version changes them, typing still works, the text may be recorded again, and the test log shows a "GPTDriver Warning" activity, once per session. One change goes unnoticed: if XCTest attaches its record of the typing in another way.
 
 If the hooks get in your way, switch them off with the environment variable `GPTDRIVER_DISABLE_TYPING_HOOKS=1` in the test runner. They are then never installed, and XCTest records typed text as usual. From the command line, `xcodebuild` passes on variables with this prefix:
 
@@ -257,6 +260,9 @@ TEST_RUNNER_GPTDRIVER_DISABLE_TYPING_HOOKS=1 xcodebuild test ...
 The SDK does not hide:
 
 - Text that your own code types, for example in a `nativeAction`.
+- Taps. Logs and activity names show where the SDK taps, so the taps on an on-screen PIN pad can be read as digits.
+- The logs of the Appium server, if you use one. It receives the text to type and may log it.
+- What is sent to the backend. Commands and assertions are sent in full, also with `logCommandText: false`, and so are the commands reported for a successful `nativeAction`. The session shows them.
 - What is on screen. Screenshots and screen recordings show it, and XCTest's own diagnostics can include the contents of ordinary text fields. iOS masks secure text fields, but can show the last typed character for a moment.
 
 ### Caching

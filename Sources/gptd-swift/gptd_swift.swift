@@ -249,7 +249,7 @@ class NativeActionExecutor {
     private let charactersPerSecond: Int?
     /// Whether XCTest's internals are hooked while typing, see `hidesTypingFromXCTest(environment:)`.
     private let hidesTypingFromXCTest: Bool
-    private let redact: (String) -> String
+    private let redactor: SessionRedactor
     /// Replaceable so tests can type and read activity names without an app to type into.
     private let typeText: ((String) -> Void)?
     private let recordActivity: (String) -> Void
@@ -259,7 +259,7 @@ class NativeActionExecutor {
          sessionIdProvider: @escaping () -> String?,
          charactersPerSecond: Int?,
          hidesTypingFromXCTest: Bool = NativeActionExecutor.hidesTypingFromXCTest(),
-         redact: @escaping (String) -> String = { $0 },
+         redactor: SessionRedactor = SessionRedactor(),
          typeText: ((String) -> Void)? = nil,
          recordActivity: @escaping (String) -> Void = { name in
              XCTContext.runActivity(named: name) { _ in }
@@ -269,14 +269,14 @@ class NativeActionExecutor {
         self.sessionIdProvider = sessionIdProvider
         self.charactersPerSecond = charactersPerSecond
         self.hidesTypingFromXCTest = hidesTypingFromXCTest
-        self.redact = redact
+        self.redactor = redactor
         self.typeText = typeText
         self.recordActivity = recordActivity
     }
     
     private func log(_ level: GPTLogLevel, _ message: String, metadata: [String: Any] = [:]) {
         let sessionId = sessionIdProvider() ?? "no-session"
-        let metadataString = describeMetadata(metadata, redact: redact)
+        let metadataString = describeMetadata(metadata, redact: redactor.redact)
         if metadataString.isEmpty {
             logger.log(level: level.osLogType, "[gptd-session:\(sessionId)] \(message, privacy: .public)")
         } else {
@@ -632,17 +632,13 @@ class NativeActionExecutor {
             return
         }
         let hidden = GPTDTypeWithoutRecordingText(text) { typeText(text) }
-        if !hidden && !warnedAboutRecordedText {
-            warnedAboutRecordedText = true
+        if !hidden && redactor.shouldWarnAboutTyping() {
             let warning = "This version of XCTest may record typed text in its own activities and logs"
             log(.warning, warning)
             // The system log does not reach the CI log of a physical device, activities do.
             recordActivity("GPTDriver Warning: \(warning)")
         }
     }
-
-    /// One warning per executor, which is one per command.
-    private var warnedAboutRecordedText = false
 
     private func executeKeyActions(_ actions: [WebDriverAction], cacheHit: Bool) async {
         let cacheLabel = cacheHit ? " [cached]" : ""
@@ -1683,7 +1679,7 @@ public class GptDriver {
                                                         self?.gptDriverSessionId
                                                     },
                                                     charactersPerSecond: charactersPerSecond,
-                                                    redact: redactor.redact)
+                                                    redactor: redactor)
                 if let data = command.data {
                     await executor.executeCommand(with: data, cacheHit: cacheHit)
                 } else {
@@ -1824,6 +1820,9 @@ public class GptDriver {
     
     private static let maxErrorDetailLength = 500
     
+    /// How much of a refusal body is searched for typed text.
+    private static let maxSearchedErrorLength = 20_000
+    
     private static let httpDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1891,9 +1890,14 @@ public class GptDriver {
         }
         
         func describe(_ text: String) -> String {
-            // Cut generously first, so a whole HTML page is not searched, and exactly afterwards,
-            // so a typed text at the cut is still recognised.
-            truncateForError(redactor.redact(String(text.prefix(maxErrorDetailLength * 4))))
+            // Redacted before it is cut, or the first part of a long typed text would be left. Of
+            // a very long body only the beginning is searched. Its end can hold such a first part,
+            // so as much as one can be long is dropped there.
+            let longestQuote = redactor.longestQuote
+            let searched = String(text.prefix(maxSearchedErrorLength + longestQuote))
+            let redacted = redactor.redact(searched)
+            guard searched.utf8.count < text.utf8.count else { return truncateForError(redacted) }
+            return String(redacted.dropLast(longestQuote).prefix(maxErrorDetailLength)) + "... (truncated)"
         }
         
         if let detail = body?["detail"] {

@@ -13,11 +13,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// does not change.
 ///
 /// Scoped to the calling thread and to the block. The hooks are installed on first use and look
-/// XCTest's internals up at runtime: if a future Xcode renames one, the block still runs and only
-/// that piece stops being hidden.
+/// XCTest's internals up at runtime: if a future Xcode renames one or stops calling it, the block
+/// still runs and only that piece stops being hidden.
 ///
-/// @return NO if the text may have been recorded: one of those pieces was not found, or XCTest
-///         named no activity after the text, which means it now records typing in another way.
+/// @return NO if the text may have been recorded: one of the methods to hook was not found, XCTest
+///         named no activity after the text, or it did not create the keyboard event through the
+///         hooked methods. A change to how the archive is attached goes unnoticed as long as the
+///         hooked method exists, because XCTest does not have to attach one.
 FOUNDATION_EXPORT BOOL GPTDTypeWithoutRecordingText(NSString *text, NS_NOESCAPE void (^block)(void));
 
 NS_ASSUME_NONNULL_END

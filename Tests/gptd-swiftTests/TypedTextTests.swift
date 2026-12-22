@@ -38,6 +38,21 @@ final class TypedTextTests: XCTestCase {
         XCTAssertEqual(result.log.filter { $0.contains(warning) }.count, 1)
     }
 
+    /// Every command gets its own executor.
+    func testTypingWarnsOncePerSession() async throws {
+        let session = SessionRedactor()
+        func warnings() async throws -> Int {
+            try await type("a", charactersPerSecond: nil, redactor: session, xctestTitle: { _ in "Enter something" })
+                .activities.filter { $0.contains("Warning") }.count
+        }
+        var counts = [try await warnings(), try await warnings()]
+        XCTAssertEqual(counts, [1, 0])
+
+        session.reset()
+        counts = [try await warnings()]
+        XCTAssertEqual(counts, [1])
+    }
+
     func testTypingLeavesXCTestAloneWhenSwitchedOff() async throws {
         let result = try await type(secret, charactersPerSecond: nil, hidesTypingFromXCTest: false)
 
@@ -69,6 +84,7 @@ final class TypedTextTests: XCTestCase {
                      "Enter \"\(secret)\"",
                      "Enter \(secret) now",
                      "Find the Application"].map(Self.nameOfActivity)
+            _ = KeyboardEvent(typing: self.secret)
         }
 
         XCTAssertTrue(hidden)
@@ -83,8 +99,20 @@ final class TypedTextTests: XCTestCase {
         }
     }
 
-    func testReportsWhenNoActivityWasNamedAfterTheText() {
-        XCTAssertFalse(GPTDTypeWithoutRecordingText(secret) { _ = Self.nameOfActivity("Enter something") })
+    /// The hooked methods can still exist in an Xcode that no longer uses them for typing.
+    func testReportsWhenAHookedMethodWasNotUsed() {
+        func isHidden(title: String?, parts: KeyboardEvent.Parts) -> Bool {
+            GPTDTypeWithoutRecordingText(secret) {
+                if let title { _ = Self.nameOfActivity(title) }
+                _ = KeyboardEvent(typing: self.secret, parts: parts)
+            }
+        }
+        let title = "Type '\(secret)' into Application"
+        XCTAssertTrue(isHidden(title: title, parts: .all))
+        XCTAssertFalse(isHidden(title: "Enter something", parts: .all))
+        XCTAssertFalse(isHidden(title: nil, parts: .all))
+        XCTAssertFalse(isHidden(title: title, parts: .path))
+        XCTAssertFalse(isHidden(title: title, parts: .record))
     }
 
     func testActivitiesOutsideTypingAreLeftAlone() {
@@ -106,6 +134,7 @@ final class TypedTextTests: XCTestCase {
         let hidden = GPTDTypeWithoutRecordingText("outer") {
             GPTDTypeWithoutRecordingText("in") { names.append(Self.nameOfActivity("Type 'in' into App")) }
             names.append(Self.nameOfActivity("Type 'outer' into App"))
+            _ = KeyboardEvent(typing: "outer")
         }
         XCTAssertTrue(hidden)
         XCTAssertEqual(names, ["Type 2 characters", "Type 5 characters"])
@@ -172,6 +201,8 @@ final class TypedTextTests: XCTestCase {
 
     func testEscapedTextIsRemoved() {
         assertRedacted(["a\"b\\c1"], #"{"text": "a\"b\\c1"}"#, #"{"text": "<6 characters>"}"#)
+        assertRedacted(["ab/cd/1"], #"{"text": "ab\/cd\/1"} ab/cd/1"#, #"{"text": "<7 characters>"} <7 characters>"#)
+        assertRedacted(["ü/1\r2"], #"\u00fc\/1\r2"#, "<5 characters>")
         assertRedacted(["p@ss w&rd"], "/x?p=p%40ss%20w%26rd&q=p%40ss+w%26rd", "/x?p=<9 characters>&q=<9 characters>")
         assertRedacted(["<b>&'1"], "&lt;b&gt;&amp;&#39;1", "<6 characters>")
         assertRedacted(["müller1"], #"m\u00fcller1 M\U00FCLLER1 m%C3%BCller1"#,
@@ -196,6 +227,50 @@ final class TypedTextTests: XCTestCase {
         assertRedacted(["123"], "Error 1234, code 123", "Error 1234, code <3 characters>")
     }
 
+    /// "5<4 characters>67" would say which digits were typed.
+    func testNumbersAreNotRemovedInsideLongerOnes() {
+        assertRedacted(["1234"], "Order 51234567, 91234, 12345, code 1234.", "Order 51234567, 91234, 12345, code <4 characters>.")
+        assertRedacted(["12/05/1990"], "112/05/1990 or 12/05/1990", "112/05/1990 or <10 characters>")
+        assertRedacted(["1", "2", "3", "4"], "PIN=1234, x1234x, 912345", "PIN=<4 characters>, x<4 characters>x, 912345")
+        // Digits of an escape are not part of the number after it.
+        assertRedacted(["1234"], #"q=%201234 \u00201234"#, #"q=%20<4 characters> \u0020<4 characters>"#)
+        assertRedacted(["123"], #"q=%3D123 \n123"#, #"q=%3D<3 characters> \n<3 characters>"#)
+        // Other texts are still replaced anywhere.
+        assertRedacted(["ab12"], "9ab129", "9<4 characters>9")
+    }
+
+    func testOnlyTheLatestTextsAreRemembered() {
+        let redactor = SessionRedactor()
+        redactor.record([.text("first-1"), .text("second-2")])
+        redactor.record((1..<SessionRedactor.maxPieces).map { _ in .text("a") })
+        XCTAssertEqual(redactor.redact("first-1 second-2"), "first-1 <8 characters>")
+    }
+
+    /// Measured in processor time, so a busy machine does not matter.
+    func testRedactionTimeIsLimited() {
+        func seconds(_ block: () -> Void) -> Double {
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            block()
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+        }
+        let session = SessionRedactor()
+        session.record((0..<500).map { .text("typed text number \($0)") } + [.text(secret)])
+        let message = String(repeating: "Could not find the field. ", count: 80) + secret
+        let perMessage = seconds {
+            for _ in 0..<10 { XCTAssertFalse(session.redact(message).contains(secret)) }
+        } / 10
+        print("Redaction: \(perMessage) s per message")
+        XCTAssertLessThan(perMessage, 0.05)
+
+        let repetitive = SessionRedactor()
+        repetitive.record(Array(repeating: .text("1"), count: 500))
+        var redacted = ""
+        let worst = seconds { redacted = repetitive.redact(String(repeating: "1", count: 2000)) }
+        print("Redaction: \(worst) s for a repetitive message")
+        XCTAssertLessThan(worst, 2)
+        XCTAssertEqual(redacted, "<2000 characters, not shown because they repeat typed text too often>")
+    }
+
     func testRefusalDoesNotRepeatWhatWasSent() throws {
         let error: [String: Any] = ["msg": "Field required", "input": ["value": "sent-1"], "ctx": ["input": "sent-2"]]
         for body in [["detail": [error]], ["detail": error], ["errors": [error]]] as [[String: Any]] {
@@ -216,6 +291,22 @@ final class TypedTextTests: XCTestCase {
         redactor.record([.text(secret)])
         let body = Data((String(repeating: "x", count: 494) + " " + secret).utf8)
         XCTAssertFalse(GptDriver.describeResponseBody(body, redactor: redactor).contains("Zq7"))
+    }
+
+    func testLongTypedTextIsRemovedBeforeTheMessageIsCut() {
+        let text = (0..<2500).map { "k\($0)" }.joined()
+        let redactor = SessionRedactor()
+        redactor.record([.text(text)])
+        func describe(_ body: String) -> String {
+            GptDriver.describeResponseBody(Data(body.utf8), redactor: redactor)
+        }
+        XCTAssertEqual(describe("Got \(text)"), "Got <\(text.count) characters>")
+        // Longer than what is searched, so the last repetition is only partly seen.
+        let long = describe("Got " + String(repeating: text, count: 12))
+        XCTAssertFalse(long.contains("k0"), long)
+        XCTAssertTrue(long.hasSuffix("... (truncated)"), long)
+        // An ordinary long page keeps its beginning.
+        XCTAssertTrue(describe("Bad Gateway " + String(repeating: "-", count: 200_000)).hasPrefix("Bad Gateway ---"))
     }
 
     func testRefusedTypingRequestReportsOnlyTheErrorCode() throws {
@@ -302,10 +393,12 @@ final class TypedTextTests: XCTestCase {
 
     /// Runs the key actions through the executor and collects everything it writes. The log is
     /// read back from the system, so this covers how it is formatted and its privacy as well.
-    /// In place of `XCUIElement.typeText`, an activity named like XCTest's is recorded.
+    /// In place of `XCUIElement.typeText`, an activity named like XCTest's is recorded and a
+    /// keyboard event is created.
     private func type(_ keys: String,
                       charactersPerSecond: Int?,
                       hidesTypingFromXCTest: Bool = true,
+                      redactor: SessionRedactor = SessionRedactor(),
                       xctestTitle: @escaping (String) -> String = { "Type '\($0)' into Application" }
     ) async throws -> Typing {
         let subsystem = "gptd-swift-tests-\(UUID().uuidString)"
@@ -315,9 +408,11 @@ final class TypedTextTests: XCTestCase {
                                             sessionIdProvider: { "session" },
                                             charactersPerSecond: charactersPerSecond,
                                             hidesTypingFromXCTest: hidesTypingFromXCTest,
+                                            redactor: redactor,
                                             typeText: {
                                                 result.typed += $0
                                                 result.xctestActivities.append(Self.nameOfActivity(xctestTitle($0)))
+                                                _ = KeyboardEvent(typing: $0)
                                             },
                                             recordActivity: { result.activities.append($0) })
         await executor.executeCommand(with: Self.keyData(keys), cacheHit: true)
@@ -332,10 +427,13 @@ final class TypedTextTests: XCTestCase {
 
 /// The event XCTest sends to testmanagerd for typing, built the way XCTest does.
 private struct KeyboardEvent {
+    enum Parts { case all, path, record }
+
     let redacted: Bool
     let name: String
 
-    init?(typing text: String) {
+    /// Nil unless both parts are created.
+    init?(typing text: String, parts: Parts = .all) {
         typealias InitPath = @convention(c) (AnyObject, Selector) -> Unmanaged<NSObject>
         typealias TypeText = @convention(c) (NSObject, Selector, NSString, Double, UInt64, Bool) -> Void
         typealias InitRecord = @convention(c) (AnyObject, Selector, NSString, UInt64, Int64) -> Unmanaged<NSObject>
@@ -349,9 +447,11 @@ private struct KeyboardEvent {
             return call(instance, NSSelectorFromString(selector), implementation).takeUnretainedValue()
         }
 
-        guard let path = new("XCPointerEventPath", "initForTextInput", InitPath.self, { $2($0, $1) }),
-              let record = new("XCSynthesizedEventRecord", "initWithName:displayID:interfaceOrientation:",
-                               InitRecord.self, { $2($0, $1, "Type '\(text)'" as NSString, 0, 1) })
+        let record = parts == .path ? nil : new(
+            "XCSynthesizedEventRecord", "initWithName:displayID:interfaceOrientation:",
+            InitRecord.self, { $2($0, $1, "Type '\(text)'" as NSString, 0, 1) })
+        guard parts != .record,
+              let path = new("XCPointerEventPath", "initForTextInput", InitPath.self, { $2($0, $1) })
         else { return nil }
 
         let selector = NSSelectorFromString("typeText:atOffset:typingSpeed:shouldRedact:")
@@ -360,7 +460,7 @@ private struct KeyboardEvent {
 
         guard let event = (path.value(forKey: "pointerEvents") as? [NSObject])?.last,
               let redacted = event.value(forKey: "shouldRedact") as? Bool,
-              let name = record.value(forKey: "name") as? String else { return nil }
+              let name = record?.value(forKey: "name") as? String else { return nil }
         self.redacted = redacted
         self.name = name
     }

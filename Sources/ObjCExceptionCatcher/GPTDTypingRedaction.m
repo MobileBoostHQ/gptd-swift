@@ -5,6 +5,8 @@
 @interface GPTDTypingScope : NSObject
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic) BOOL rewroteTitle;
+@property (nonatomic) BOOL redactedEvent;
+@property (nonatomic) BOOL namedEvent;
 @end
 
 @implementation GPTDTypingScope
@@ -32,14 +34,16 @@ static NSString *GPTDCharacterCount(NSString *text) {
 /// when the first attempt found no keyboard focus; long texts are cut short. Should the wording
 /// change, the text itself is still recognised: in quotes, or anywhere if it is long enough not
 /// to be part of another word by chance.
-static NSString *GPTDTitleWithoutTypedText(NSString *title) {
+///
+/// `found` is set if the text was recognised in quotes.
+static NSString *GPTDTitleWithoutTypedText(NSString *title, BOOL *found) {
     GPTDTypingScope *scope = GPTDCurrentScope();
     if (scope == nil || scope.text.length == 0 || title == nil) {
         return title;
     }
     NSString *count = GPTDCharacterCount(scope.text);
     if ([title containsString:@"Type '"]) {
-        scope.rewroteTitle = YES;
+        *found = YES;
         return [title hasPrefix:@"Retrying"]
             ? [@"Retrying to type " stringByAppendingString:count]
             : [@"Type " stringByAppendingString:count];
@@ -49,7 +53,7 @@ static NSString *GPTDTitleWithoutTypedText(NSString *title) {
     for (NSArray<NSString *> *quotes in @[@[@"'", @"'"], @[@"\"", @"\""], @[@"“", @"”"], @[@"‘", @"’"], @[@"`", @"`"]]) {
         NSString *quoted = [NSString stringWithFormat:@"%@%@%@", quotes[0], scope.text, quotes[1]];
         if ([title containsString:quoted]) {
-            scope.rewroteTitle = YES;
+            *found = YES;
             title = [title stringByReplacingOccurrencesOfString:quoted withString:placeholder];
         }
     }
@@ -64,7 +68,10 @@ typedef void (*SetTitleIMP)(id, SEL, NSString *);
 static SetTitleIMP sOriginalSetTitle = NULL;
 
 static void gptd_setTitle(id self, SEL _cmd, NSString *title) {
-    sOriginalSetTitle(self, _cmd, GPTDTitleWithoutTypedText(title));
+    BOOL found = NO;
+    title = GPTDTitleWithoutTypedText(title, &found);
+    if (found) { GPTDCurrentScope().rewroteTitle = YES; }
+    sOriginalSetTitle(self, _cmd, title);
 }
 
 /// The part of XCTAttachment needed here, so this target does not have to link XCTest.
@@ -89,8 +96,9 @@ static TypeTextIMP sOriginalTypeText = NULL;
 
 static void gptd_typeText(id self, SEL _cmd, NSString *text, double offset,
                           unsigned long long speed, BOOL shouldRedact) {
-    BOOL redact = shouldRedact || GPTDCurrentScope() != nil;
-    sOriginalTypeText(self, _cmd, text, offset, speed, redact);
+    GPTDTypingScope *scope = GPTDCurrentScope();
+    scope.redactedEvent = YES;
+    sOriginalTypeText(self, _cmd, text, offset, speed, shouldRedact || scope != nil);
 }
 
 // An init method consumes its receiver and returns an owned object. ARC only knows that from the
@@ -104,7 +112,9 @@ static __attribute__((ns_returns_retained)) id gptd_initRecord(__attribute__((ns
                                                                 NSString *name,
                                                                 unsigned long long displayID,
                                                                 long long orientation) {
-    return sOriginalInitRecord(self, _cmd, GPTDTitleWithoutTypedText(name), displayID, orientation);
+    GPTDCurrentScope().namedEvent = YES;
+    BOOL found = NO;
+    return sOriginalInitRecord(self, _cmd, GPTDTitleWithoutTypedText(name, &found), displayID, orientation);
 }
 
 #pragma mark - Installation
@@ -178,5 +188,5 @@ BOOL GPTDTypeWithoutRecordingText(NSString *text, NS_NOESCAPE void (^block)(void
     } @finally {
         threadDictionary[kScopeKey] = previous; // nil removes the entry
     }
-    return complete && scope.rewroteTitle;
+    return complete && scope.rewroteTitle && scope.redactedEvent && scope.namedEvent;
 }

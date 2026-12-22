@@ -30,6 +30,7 @@ final class TypingUITests: XCTestCase {
         let written = try written()
         XCTAssertTrue(written.contains("Type 1 character"))
         XCTAssertTrue(written.contains("Type 11 characters"))
+        XCTAssertEqual(written.filter { $0.contains("may record typed text") }, [], "All hooks are used")
         XCTAssertTrue(written.contains { $0.contains("Execute") && $0.contains(marker) }, "Commands are shown by default")
         assertNothingContains([plainText, secureText, "stub-api-key"], in: written)
     }
