@@ -1,26 +1,61 @@
 #import "GPTDTypingRedaction.h"
 #import <objc/runtime.h>
 
-// Set to the number of characters being typed while a block runs, absent otherwise.
-static NSString * const kTypingKey = @"GPTDTypingCharacterCount";
+/// What is being typed on the current thread while a block runs.
+@interface GPTDTypingScope : NSObject
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic) BOOL rewroteTitle;
+@end
 
-static NSNumber *GPTDTypingCharacterCount(void) {
-    return NSThread.currentThread.threadDictionary[kTypingKey];
+@implementation GPTDTypingScope
+@end
+
+static NSString * const kScopeKey = @"GPTDTypingScope";
+
+static GPTDTypingScope *GPTDCurrentScope(void) {
+    return NSThread.currentThread.threadDictionary[kScopeKey];
+}
+
+/// Counts what a person would call characters, like Swift does.
+static NSString *GPTDCharacterCount(NSString *text) {
+    __block NSUInteger count = 0;
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                             options:NSStringEnumerationByComposedCharacterSequences
+                                     | NSStringEnumerationSubstringNotRequired
+                          usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
+        count++;
+    }];
+    return count == 1 ? @"1 character" : [NSString stringWithFormat:@"%lu characters", (unsigned long)count];
 }
 
 /// XCTest's own wording for typing is "Type '<text>' into <element>", or "Retrying `Type ...`"
-/// when the first attempt found no keyboard focus. Anything else is left alone.
+/// when the first attempt found no keyboard focus; long texts are cut short. Should the wording
+/// change, the text itself is still recognised: in quotes, or anywhere if it is long enough not
+/// to be part of another word by chance.
 static NSString *GPTDTitleWithoutTypedText(NSString *title) {
-    NSNumber *count = GPTDTypingCharacterCount();
-    if (count == nil || ![title containsString:@"Type '"]) {
+    GPTDTypingScope *scope = GPTDCurrentScope();
+    if (scope == nil || scope.text.length == 0 || title == nil) {
         return title;
     }
-    NSString *what = count.unsignedIntegerValue == 1
-        ? @"1 character"
-        : [NSString stringWithFormat:@"%@ characters", count];
-    return [title hasPrefix:@"Retrying"]
-        ? [NSString stringWithFormat:@"Retrying to type %@", what]
-        : [NSString stringWithFormat:@"Type %@", what];
+    NSString *count = GPTDCharacterCount(scope.text);
+    if ([title containsString:@"Type '"]) {
+        scope.rewroteTitle = YES;
+        return [title hasPrefix:@"Retrying"]
+            ? [@"Retrying to type " stringByAppendingString:count]
+            : [@"Type " stringByAppendingString:count];
+    }
+
+    NSString *placeholder = [NSString stringWithFormat:@"<%@>", count];
+    for (NSArray<NSString *> *quotes in @[@[@"'", @"'"], @[@"\"", @"\""], @[@"“", @"”"], @[@"‘", @"’"], @[@"`", @"`"]]) {
+        NSString *quoted = [NSString stringWithFormat:@"%@%@%@", quotes[0], scope.text, quotes[1]];
+        if ([title containsString:quoted]) {
+            scope.rewroteTitle = YES;
+            title = [title stringByReplacingOccurrencesOfString:quoted withString:placeholder];
+        }
+    }
+    return scope.text.length < 4
+        ? title
+        : [title stringByReplacingOccurrencesOfString:scope.text withString:placeholder];
 }
 
 #pragma mark - Replacements
@@ -42,7 +77,7 @@ static AddAttachmentIMP sOriginalAddAttachment = NULL;
 
 /// XCTest attaches an archive of the event, text included, and keeps it when the test fails.
 static void gptd_addAttachment(id self, SEL _cmd, id<GPTDAttachment> attachment) {
-    if (GPTDTypingCharacterCount() != nil
+    if (GPTDCurrentScope() != nil
         && [attachment.uniformTypeIdentifier.lowercaseString containsString:@"synthesized"]) {
         return;
     }
@@ -54,7 +89,7 @@ static TypeTextIMP sOriginalTypeText = NULL;
 
 static void gptd_typeText(id self, SEL _cmd, NSString *text, double offset,
                           unsigned long long speed, BOOL shouldRedact) {
-    BOOL redact = shouldRedact || GPTDTypingCharacterCount() != nil;
+    BOOL redact = shouldRedact || GPTDCurrentScope() != nil;
     sOriginalTypeText(self, _cmd, text, offset, speed, redact);
 }
 
@@ -130,16 +165,18 @@ static BOOL GPTDInstallTypingRedaction(void) {
     return complete;
 }
 
-BOOL GPTDTypeWithoutRecordingText(NSUInteger characterCount, NS_NOESCAPE void (^block)(void)) {
+BOOL GPTDTypeWithoutRecordingText(NSString *text, NS_NOESCAPE void (^block)(void)) {
     BOOL complete = GPTDInstallTypingRedaction();
 
+    GPTDTypingScope *scope = [GPTDTypingScope new];
+    scope.text = text;
     NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
-    NSNumber *previous = threadDictionary[kTypingKey];
-    threadDictionary[kTypingKey] = @(characterCount);
+    GPTDTypingScope *previous = threadDictionary[kScopeKey];
+    threadDictionary[kScopeKey] = scope;
     @try {
         block();
     } @finally {
-        threadDictionary[kTypingKey] = previous; // nil removes the entry
+        threadDictionary[kScopeKey] = previous; // nil removes the entry
     }
-    return complete;
+    return complete && scope.rewroteTitle;
 }

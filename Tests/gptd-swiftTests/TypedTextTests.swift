@@ -14,6 +14,10 @@ final class TypedTextTests: XCTestCase {
 
             XCTAssertEqual(result.typed, secret)
             XCTAssertEqual(result.activities, ["GPTDriver Typing Text: <13 characters> [cached]"])
+            // XCTest's own activities, through the hook.
+            XCTAssertEqual(result.xctestActivities, charactersPerSecond == nil
+                ? ["Type 13 characters"]
+                : Array(repeating: "Type 1 character", count: 13))
             XCTAssertTrue(result.log.contains { $0.contains("characterCount=13") }, "\(result.log)")
             XCTAssertFalse(result.log.contains { $0.contains(secret) }, "\(result.log)")
         }
@@ -26,74 +30,192 @@ final class TypedTextTests: XCTestCase {
         XCTAssertEqual(result.activities, ["GPTDriver Typing Text: ⌫⌫<6 characters>⏎ [cached]"])
     }
 
+    func testTypingWarnsWhenXCTestNamesNoActivityAfterTheText() async throws {
+        let result = try await type(secret, charactersPerSecond: 1000, xctestTitle: { _ in "Enter something" })
+
+        let warning = "This version of XCTest may record typed text in its own activities and logs"
+        XCTAssertEqual(result.activities.filter { $0 == "GPTDriver Warning: \(warning)" }.count, 1)
+        XCTAssertEqual(result.log.filter { $0.contains(warning) }.count, 1)
+    }
+
+    func testTypingLeavesXCTestAloneWhenSwitchedOff() async throws {
+        let result = try await type(secret, charactersPerSecond: nil, hidesTypingFromXCTest: false)
+
+        XCTAssertEqual(result.typed, secret)
+        XCTAssertEqual(result.xctestActivities, ["Type '\(secret)' into Application"])
+        XCTAssertEqual(result.activities, ["GPTDriver Typing Text: <13 characters> [cached]"])
+    }
+
+    func testSwitchIsReadFromTheEnvironment() {
+        func hides(_ environment: [String: String]) -> Bool {
+            NativeActionExecutor.hidesTypingFromXCTest(environment: environment)
+        }
+        XCTAssertTrue(hides([:]))
+        XCTAssertTrue(hides(["GPTDRIVER_DISABLE_TYPING_HOOKS": "0"]))
+        XCTAssertFalse(hides(["GPTDRIVER_DISABLE_TYPING_HOOKS": "1"]))
+        XCTAssertFalse(hides(["GPTDRIVER_DISABLE_TYPING_HOOKS": "TRUE"]))
+    }
+
     // MARK: - What XCTest records itself
 
-    /// XCTest names its own activity after the text. If this fails on a new Xcode, look for what
-    /// replaced the methods GPTDTypingRedaction.m hooks.
+    /// If one of these fails on a new Xcode, look for what replaced the methods
+    /// GPTDTypingRedaction.m hooks.
     func testXCTestActivityForTypingIsRewritten() {
         var names: [String] = []
-        let complete = GPTDTypeWithoutRecordingText(13) {
-            for name in ["Type '\(secret)' into Application",
-                         "Retrying `Type '\(secret)' into Application` (attempt #2)",
-                         "Find the Application"] {
-                XCTContext.runActivity(named: name) { names.append($0.name) }
-            }
+        let hidden = GPTDTypeWithoutRecordingText(secret) {
+            names = ["Type '\(secret)' into Application",
+                     "Type 'Zq7-pa...' into Application",
+                     "Retrying `Type '\(secret)' into Application` (attempt #2)",
+                     "Enter \"\(secret)\"",
+                     "Enter \(secret) now",
+                     "Find the Application"].map(Self.nameOfActivity)
         }
 
-        XCTAssertTrue(complete, "Part of XCTest's typing internals was not found")
-        XCTAssertEqual(names, ["Type 13 characters", "Retrying to type 13 characters", "Find the Application"])
+        XCTAssertTrue(hidden)
+        XCTAssertEqual(names, ["Type 13 characters", "Type 13 characters", "Retrying to type 13 characters",
+                               "Enter <13 characters>", "Enter <13 characters> now", "Find the Application"])
+    }
+
+    func testShortTextIsOnlyRecognisedInQuotes() {
+        GPTDTypeWithoutRecordingText("a") {
+            XCTAssertEqual(Self.nameOfActivity("Find the Application"), "Find the Application")
+            XCTAssertEqual(Self.nameOfActivity("Enter 'a'"), "Enter <1 character>")
+        }
+    }
+
+    func testReportsWhenNoActivityWasNamedAfterTheText() {
+        XCTAssertFalse(GPTDTypeWithoutRecordingText(secret) { _ = Self.nameOfActivity("Enter something") })
+    }
+
+    func testActivitiesOutsideTypingAreLeftAlone() {
+        let title = "Type 'hello' into Application"
+        GPTDTypeWithoutRecordingText("hello") {}
+        XCTAssertEqual(Self.nameOfActivity(title), title)
+
+        let exception = GPTDCatchObjCException {
+            GPTDTypeWithoutRecordingText("hello") {
+                NSException(name: .genericException, reason: nil, userInfo: nil).raise()
+            }
+        }
+        XCTAssertNotNil(exception)
+        XCTAssertEqual(Self.nameOfActivity(title), title, "An exception must end the redaction")
+    }
+
+    func testNestedTypingReturnsToTheOuterText() {
+        var names: [String] = []
+        let hidden = GPTDTypeWithoutRecordingText("outer") {
+            GPTDTypeWithoutRecordingText("in") { names.append(Self.nameOfActivity("Type 'in' into App")) }
+            names.append(Self.nameOfActivity("Type 'outer' into App"))
+        }
+        XCTAssertTrue(hidden)
+        XCTAssertEqual(names, ["Type 2 characters", "Type 5 characters"])
     }
 
     func testKeyboardEventIsNotAttachedWhileTyping() {
-        var kept: [String?] = []
-        GPTDTypeWithoutRecordingText(13) {
+        func keptAttachments() -> [String?] {
             XCTContext.runActivity(named: "Type") { activity in
                 for type in ["com.apple.dt.xctest.synthesized-event-record", "public.plain-text"] {
                     activity.add(XCTAttachment(uniformTypeIdentifier: type, name: type, payload: Data(), userInfo: nil))
                 }
-                let attachments = (activity as AnyObject).value(forKey: "attachments") as? [XCTAttachment]
-                kept = (attachments ?? []).map(\.name)
+                return ((activity as AnyObject).value(forKey: "attachments") as? [XCTAttachment] ?? []).map(\.name)
             }
         }
-        XCTAssertEqual(kept, ["public.plain-text"])
+        var whileTyping: [String?] = []
+        GPTDTypeWithoutRecordingText(secret) { whileTyping = keptAttachments() }
+
+        XCTAssertEqual(whileTyping, ["public.plain-text"])
+        XCTAssertEqual(keptAttachments().count, 2)
     }
 
-    func testActivitiesOutsideTypingAreLeftAlone() {
-        GPTDTypeWithoutRecordingText(1) {}
-        XCTContext.runActivity(named: "Type 'hello' into Application") {
-            XCTAssertEqual($0.name, "Type 'hello' into Application")
-        }
+    func testKeyboardEventIsRedacted() {
+        var whileTyping: KeyboardEvent?
+        GPTDTypeWithoutRecordingText(secret) { whileTyping = KeyboardEvent(typing: self.secret) }
+        XCTAssertEqual(whileTyping?.redacted, true)
+        XCTAssertEqual(whileTyping?.name, "Type 13 characters")
+
+        let outside = KeyboardEvent(typing: secret)
+        XCTAssertEqual(outside?.redacted, false)
+        XCTAssertEqual(outside?.name, "Type '\(secret)'")
     }
 
     // MARK: - Messages from the server
 
-    func testTypedTextIsFoundInCommandData() {
-        XCTAssertEqual(TypedText.texts(inCommandData: keyData("\u{E003}abc def\u{E007}123")), ["abc def", "123"])
-        XCTAssertEqual(TypedText.texts(inCommandData: ["value": "error detected"]), [])
-        XCTAssertEqual(TypedText.texts(inCommandData: nil), [])
+    func testCommandDataIsReadInOrder() {
+        XCTAssertEqual(TypedText.events(inCommandData: Self.keyData("\u{E003}abc def\u{E007}123")),
+                       [.delete, .text("abc def"), .text("123")])
+        XCTAssertEqual(TypedText.events(inCommandData: ["value": "error detected"]), [])
+        XCTAssertEqual(TypedText.events(inCommandData: nil), [])
     }
 
-    func testTypedTextIsRemovedFromMessages() {
-        XCTAssertEqual(
-            TypedText.removing([secret, "app", "1"], from: "Typed '\(secret)' in the app, 1 error happened"),
-            "Typed '<13 characters>' in the <3 characters>, 1 error happened")
+    func testTypedTextIsRemoved() {
+        assertRedacted([secret], "Typed '\(secret)' twice: ZQ7-PASS WORD", "Typed '<13 characters>' twice: <13 characters>")
+        assertRedacted(["hunter2"], "Typed xhunter2x", "Typed x<7 characters>x")
+        assertRedacted([" hunter2 "], "Typed hunter2.", "Typed <7 characters>.")
+        assertRedacted(["correct horse battery"], "Got correct horse battery", "Got <21 characters>")
+    }
+
+    func testCodeTypedOneDigitAtATimeIsRemoved() {
+        assertRedacted(["me@example.com", "1", "2", "3", "4", "5", "6"],
+                       "Code 123456 for me@example.com is wrong", "Code <6 characters> for <14 characters> is wrong")
+        assertRedacted(["123", "456"], "Code 123456 is wrong", "Code <6 characters> is wrong")
+    }
+
+    func testBackspacesAreApplied() {
+        let redactor = SessionRedactor()
+        redactor.record([.text("hunter3"), .delete, .text("2")])
+        XCTAssertEqual(redactor.redact("Typed hunter2"), "Typed <7 characters>")
+
+        // Clearing the next field must not forget the one before.
+        redactor.record(Array(repeating: .delete, count: 30))
+        XCTAssertEqual(redactor.redact("Typed hunter3"), "Typed <7 characters>")
+    }
+
+    func testEscapedTextIsRemoved() {
+        assertRedacted(["a\"b\\c1"], #"{"text": "a\"b\\c1"}"#, #"{"text": "<6 characters>"}"#)
+        assertRedacted(["p@ss w&rd"], "/x?p=p%40ss%20w%26rd&q=p%40ss+w%26rd", "/x?p=<9 characters>&q=<9 characters>")
+        assertRedacted(["<b>&'1"], "&lt;b&gt;&amp;&#39;1", "<6 characters>")
+        assertRedacted(["müller1"], #"m\u00fcller1 M\U00FCLLER1 m%C3%BCller1"#,
+                       "<7 characters> <7 characters> <7 characters>")
+    }
+
+    func testTextInOtherScriptsIsRemoved() {
+        assertRedacted(["müller1"], "Typed MU\u{0308}LLER1", "Typed <7 characters>")
+        assertRedacted(["пароль7"], "Введено пароль7", "Введено <7 characters>")
+        assertRedacted(["東京都港区"], "東京都港区を入力できません", "<5 characters>を入力できません")
+        assertRedacted(["東京"], "東京を入力、「東京」", "東京を入力、「東京」", "Two characters are never replaced")
+        assertRedacted(["東京都"], "東京都を入力、「東京都」", "東京都を入力、「<3 characters>」")
+    }
+
+    /// The other side of the trade-off described at SessionRedactor.
+    func testOrdinaryWordsAreOnlyRemovedInQuotes() {
+        let typed = ["password", "the", "Sign In", "1"]
+        assertRedacted(typed, "Could not find the password field, 1 sign in button",
+                       "Could not find the password field, 1 sign in button")
+        assertRedacted(typed, #"Typed 'password', "sign in" and \"the\""#,
+                       #"Typed '<8 characters>', "<7 characters>" and \"<3 characters>\""#)
+        assertRedacted(["123"], "Error 1234, code 123", "Error 1234, code <3 characters>")
     }
 
     func testRefusalDoesNotRepeatWhatWasSent() throws {
-        let validation = try JSONSerialization.data(withJSONObject: [
-            "detail": [["msg": "Field required", "loc": ["body", "command"], "input": ["api_key": "key-1"]]]
-        ])
-        let description = GptDriver.describeResponseBody(validation)
-        XCTAssertTrue(description.contains("Field required"))
-        XCTAssertFalse(description.contains("key-1"))
+        let error: [String: Any] = ["msg": "Field required", "input": ["value": "sent-1"], "ctx": ["input": "sent-2"]]
+        for body in [["detail": [error]], ["detail": error], ["errors": [error]]] as [[String: Any]] {
+            let description = GptDriver.describeResponseBody(try JSONSerialization.data(withJSONObject: body))
+            XCTAssertTrue(description.contains("Field required"), description)
+            XCTAssertFalse(description.contains("sent-"), description)
+        }
 
-        let quoted = try JSONSerialization.data(withJSONObject: ["detail": "Cannot type \(secret)"])
-        XCTAssertEqual(GptDriver.describeResponseBody(quoted, removing: [secret]), "Cannot type <13 characters>")
+        let redactor = SessionRedactor(apiKey: "my-api-key")
+        redactor.record([.text(secret)])
+        let quoted = try JSONSerialization.data(withJSONObject: ["detail": "Cannot type \(secret) with my-api-key"])
+        XCTAssertEqual(GptDriver.describeResponseBody(quoted, redactor: redactor),
+                       "Cannot type <13 characters> with <API key>")
     }
 
     func testTypedTextIsRemovedBeforeTheMessageIsCut() {
+        let redactor = SessionRedactor()
+        redactor.record([.text(secret)])
         let body = Data((String(repeating: "x", count: 494) + " " + secret).utf8)
-        XCTAssertFalse(GptDriver.describeResponseBody(body, removing: [secret]).contains("Zq7"))
+        XCTAssertFalse(GptDriver.describeResponseBody(body, redactor: redactor).contains("Zq7"))
     }
 
     func testRefusedTypingRequestReportsOnlyTheErrorCode() throws {
@@ -107,6 +229,17 @@ final class TypedTextTests: XCTestCase {
                        "<response to a typing request, 7 bytes>")
     }
 
+    func testRedactorCanBeUsedFromSeveralThreads() {
+        let redactor = SessionRedactor()
+        DispatchQueue.concurrentPerform(iterations: 200) { index in
+            redactor.record([.text("text-\(index)"), .delete])
+            _ = redactor.redact("Typed text-\(index)")
+            if index % 50 == 0 { redactor.reset() }
+        }
+        redactor.record([.text(secret)])
+        XCTAssertEqual(redactor.redact(secret), "<13 characters>")
+    }
+
     // MARK: - Commands
 
     func testCommandsAreLoggedUnlessTurnedOff() {
@@ -115,7 +248,30 @@ final class TypedTextTests: XCTestCase {
         XCTAssertEqual(driver(logCommandText: false).loggable(command), "<18 characters>")
     }
 
+    func testErrorsAreLoggedUnlessTurnedOff() {
+        struct Custom: LocalizedError { var errorDescription: String? { "about Zq7" } }
+        let quoting: [Error] = [GPTDriverError.executionFailed("Zq7"), GPTDriverError.creationFailed("Zq7"),
+                                GPTDriverError.httpError(statusCode: 422, path: "/x", detail: "Zq7"), Custom()]
+        for error in quoting {
+            XCTAssertTrue(driver(logCommandText: true).loggable(error).contains("Zq7"))
+            XCTAssertFalse(driver(logCommandText: false).loggable(error).contains("Zq7"))
+        }
+        XCTAssertEqual(driver(logCommandText: false).loggable(quoting[2]),
+                       "GPT Driver API returned HTTP 422 for /x: <3 characters>")
+    }
+
     // MARK: - Helpers
+
+    private func assertRedacted(_ typed: [String], _ message: String, _ expected: String,
+                                _ reason: String = "", line: UInt = #line) {
+        let redactor = SessionRedactor()
+        redactor.record(typed.map { .text($0) })
+        XCTAssertEqual(redactor.redact(message), expected, reason, line: line)
+    }
+
+    private static func nameOfActivity(_ title: String) -> String {
+        XCTContext.runActivity(named: title) { $0.name }
+    }
 
     /// Driving Appium, because the native driver cannot be created outside a UI test.
     private func driver(logCommandText: Bool) -> GptDriver {
@@ -127,7 +283,7 @@ final class TypedTextTests: XCTestCase {
                   logCommandText: logCommandText)
     }
 
-    private func keyData(_ keys: String) -> [String: Any] {
+    private static func keyData(_ keys: String) -> [String: Any] {
         ["actions": [[
             "type": "key",
             "id": "keyboard",
@@ -137,24 +293,75 @@ final class TypedTextTests: XCTestCase {
         ]]]
     }
 
-    /// Runs the key actions through the executor and collects everything it writes. The log is
-    /// read back from the system, so this covers how it is formatted and its privacy as well.
-    private func type(_ keys: String,
-                      charactersPerSecond: Int?) async throws -> (typed: String, activities: [String], log: [String]) {
-        let subsystem = "gptd-swift-tests-\(UUID().uuidString)"
+    private struct Typing {
         var typed = ""
         var activities: [String] = []
+        var xctestActivities: [String] = []
+        var log: [String] = []
+    }
+
+    /// Runs the key actions through the executor and collects everything it writes. The log is
+    /// read back from the system, so this covers how it is formatted and its privacy as well.
+    /// In place of `XCUIElement.typeText`, an activity named like XCTest's is recorded.
+    private func type(_ keys: String,
+                      charactersPerSecond: Int?,
+                      hidesTypingFromXCTest: Bool = true,
+                      xctestTitle: @escaping (String) -> String = { "Type '\($0)' into Application" }
+    ) async throws -> Typing {
+        let subsystem = "gptd-swift-tests-\(UUID().uuidString)"
+        var result = Typing()
         let executor = NativeActionExecutor(app: { fatalError("Typing is replaced, so no app is needed") }(),
                                             logger: Logger(subsystem: subsystem, category: "test"),
                                             sessionIdProvider: { "session" },
                                             charactersPerSecond: charactersPerSecond,
-                                            typeText: { typed += $0 },
-                                            recordActivity: { activities.append($0) })
-        await executor.executeCommand(with: keyData(keys), cacheHit: true)
+                                            hidesTypingFromXCTest: hidesTypingFromXCTest,
+                                            typeText: {
+                                                result.typed += $0
+                                                result.xctestActivities.append(Self.nameOfActivity(xctestTitle($0)))
+                                            },
+                                            recordActivity: { result.activities.append($0) })
+        await executor.executeCommand(with: Self.keyData(keys), cacheHit: true)
 
         guard #available(iOS 15.0, *) else { throw XCTSkip("Reading the log back needs iOS 15") }
-        let entries = try OSLogStore(scope: .currentProcessIdentifier)
+        result.log = try OSLogStore(scope: .currentProcessIdentifier)
             .getEntries(matching: NSPredicate(format: "subsystem == %@", subsystem))
-        return (typed, activities, entries.map(\.composedMessage))
+            .map(\.composedMessage)
+        return result
+    }
+}
+
+/// The event XCTest sends to testmanagerd for typing, built the way XCTest does.
+private struct KeyboardEvent {
+    let redacted: Bool
+    let name: String
+
+    init?(typing text: String) {
+        typealias InitPath = @convention(c) (AnyObject, Selector) -> Unmanaged<NSObject>
+        typealias TypeText = @convention(c) (NSObject, Selector, NSString, Double, UInt64, Bool) -> Void
+        typealias InitRecord = @convention(c) (AnyObject, Selector, NSString, UInt64, Int64) -> Unmanaged<NSObject>
+
+        func new<T>(_ className: String, _ selector: String, _ type: T.Type,
+                    _ call: (AnyObject, Selector, T) -> Unmanaged<NSObject>) -> NSObject? {
+            guard let cls = NSClassFromString(className) as? NSObject.Type,
+                  let instance = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
+                  let method = class_getInstanceMethod(cls, NSSelectorFromString(selector)) else { return nil }
+            let implementation = unsafeBitCast(method_getImplementation(method), to: type)
+            return call(instance, NSSelectorFromString(selector), implementation).takeUnretainedValue()
+        }
+
+        guard let path = new("XCPointerEventPath", "initForTextInput", InitPath.self, { $2($0, $1) }),
+              let record = new("XCSynthesizedEventRecord", "initWithName:displayID:interfaceOrientation:",
+                               InitRecord.self, { $2($0, $1, "Type '\(text)'" as NSString, 0, 1) })
+        else { return nil }
+
+        let selector = NSSelectorFromString("typeText:atOffset:typingSpeed:shouldRedact:")
+        guard let method = class_getInstanceMethod(Swift.type(of: path), selector) else { return nil }
+        unsafeBitCast(method_getImplementation(method), to: TypeText.self)(path, selector, text as NSString, 0, 60, false)
+
+        guard let event = (path.value(forKey: "pointerEvents") as? [NSObject])?.last,
+              let redacted = event.value(forKey: "shouldRedact") as? Bool,
+              let name = record.value(forKey: "name") as? String else { return nil }
+        self.redacted = redacted
+        self.name = name
     }
 }

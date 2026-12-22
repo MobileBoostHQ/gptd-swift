@@ -223,18 +223,7 @@ That is faster and is how the SDK behaved before this setting existed, but it is
 
 ### What reaches your logs
 
-The SDK does not write the text it types into your app to the system log, to test activity names or to errors, because it can be a password or a one-time code. You see its length instead:
-
-```
-t =    21.40s GPTDriver Typing Text: <12 characters>⏎
-```
-
-XCTest records typing in an activity of its own ("Type '...' into ..."), and the SDK replaces the text there in the same way while it types. Two things stay outside its control:
-
-- Text that your own code types, for example in a `nativeAction`, is recorded by XCTest as usual.
-- What is visible on screen can be recorded: screenshots and screen recordings show it, and XCTest's own diagnostics can include the contents of ordinary text fields. Secure text fields only show dots.
-
-The commands and assertions you pass to the SDK do appear in full, since they are what makes a log readable. If yours contain values that must not reach a CI log, turn that off:
+**If a command contains a secret, pass `logCommandText: false`.** Commands and assertions are shown in full by default, in the system log and in test activity names, because they are what makes a log readable:
 
 ```swift
 let gptDriver = GptDriver(
@@ -244,7 +233,31 @@ let gptDriver = GptDriver(
 )
 ```
 
-Commands and assertions are then shown by their length as well, in the log, in activity names and in the error of a failed assertion. They are still sent to the backend and shown in the session recording. When a step fails, the error you catch still carries the backend's explanation, which may refer to the command.
+Logs, activity names and the error of a failed assertion then show their length instead. They are still sent to the backend and shown in the session recording. When a step fails, the error you catch still carries the backend's explanation, which may quote the command.
+
+The text the SDK types is shown by its length, whatever `logCommandText` is:
+
+```
+t =    21.40s GPTDriver Typing Text: <12 characters>⏎
+```
+
+Text that comes back from the server, and log lines written after typing, are searched for what the session typed. This is best effort:
+
+- One or two ordinary words are only replaced inside quotes. Otherwise typing "password" would make "Could not find the password field" unreadable. A password that is a plain word can therefore stay visible in a message that does not quote it.
+- One or two characters are never replaced on their own.
+
+XCTest records typing itself, in an activity ("Type '...' into ..."), in an attachment of a failing test and in the system log. While the SDK types, it hooks XCTest to hide the text there too. The hooks rely on XCTest internals. If an Xcode version changes them, typing still works, the text may be recorded again, and the test log shows a "GPTDriver Warning" activity.
+
+If the hooks get in your way, switch them off with the environment variable `GPTDRIVER_DISABLE_TYPING_HOOKS=1` in the test runner. They are then never installed, and XCTest records typed text as usual. From the command line, `xcodebuild` passes on variables with this prefix:
+
+```
+TEST_RUNNER_GPTDRIVER_DISABLE_TYPING_HOOKS=1 xcodebuild test ...
+```
+
+The SDK does not hide:
+
+- Text that your own code types, for example in a `nativeAction`.
+- What is on screen. Screenshots and screen recordings show it, and XCTest's own diagnostics can include the contents of ordinary text fields. iOS masks secure text fields, but can show the last typed character for a moment.
 
 ### Caching
 
