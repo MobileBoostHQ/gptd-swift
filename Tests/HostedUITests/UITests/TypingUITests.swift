@@ -108,6 +108,35 @@ final class TypingUITests: XCTestCase {
         assertNothingContains([secureText, "stub-api-key"], in: written)
     }
 
+    /// Without keyboard focus XCTest records a failure and types nothing.
+    func testTypingWithoutFocusDoesNotWarn() throws {
+        let driver = GptDriver(apiKey: "stub-api-key", nativeApp: app, charactersPerSecond: nil)
+        StubServer.executeReplies = [StubServer.typing(secureText, status: "success")]
+        // XCTest ends the test method with the expected failure, so the checks are in a teardown block.
+        addTeardownBlock { [self] in
+            let written = try written()
+            XCTAssertTrue(written.contains("Type 10 characters"), "\(written)")
+            XCTAssertTrue(written.contains("Retrying to type 10 characters"), "\(written)")
+            XCTAssertEqual(written.filter { $0.contains("may record typed text") }, [])
+            assertNothingContains([secureText], in: written)
+        }
+        let options = XCTExpectedFailure.Options()
+        options.issueMatcher = { $0.compactDescription.contains("keyboard focus") }
+        XCTExpectFailure("Nothing has keyboard focus", options: options) { try? driver.execute("Fill a field") }
+    }
+
+    /// The parts of a text typed with raw line breaks are found one by one.
+    func testLinesAreRemovedFromErrors() throws {
+        let driver = GptDriver(apiKey: "stub-api-key", nativeApp: app, charactersPerSecond: nil)
+        app.textFields["plain"].tap()
+        StubServer.executeReplies = [StubServer.typing("Ml9-first\tMl9-second", status: "inProgress"),
+                                     StubServer.failure("Expected 'Ml9-second' after 'Ml9-first'")]
+        XCTAssertThrowsError(try driver.execute("Fill the form")) {
+            XCTAssertTrue("\($0)".contains("Expected '<10 characters>' after '<9 characters>'"), "\($0)")
+        }
+        assertNothingContains(["Ml9-"], in: try written())
+    }
+
     func testRefusedAppiumTypingIsNotQuoted() throws {
         let driver = GptDriver(apiKey: "stub-api-key", appiumServerUrl: URL(string: "http://localhost:4723")!,
                                deviceName: "iPhone", platform: "iOS", platformVersion: "26.2")

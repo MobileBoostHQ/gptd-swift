@@ -111,6 +111,8 @@ final class TypedTextTests: XCTestCase {
         XCTAssertTrue(isHidden(title: title, parts: .all))
         XCTAssertFalse(isHidden(title: "Enter something", parts: .all))
         XCTAssertFalse(isHidden(title: nil, parts: .all))
+        XCTAssertFalse(isHidden(title: title, parts: .other), "An event XCTest created in another way")
+        XCTAssertTrue(isHidden(title: title, parts: .none), "Typing failed before there was an event")
         XCTAssertFalse(isHidden(title: title, parts: .path))
         XCTAssertFalse(isHidden(title: title, parts: .record))
     }
@@ -209,6 +211,40 @@ final class TypedTextTests: XCTestCase {
                        "<7 characters> <7 characters> <7 characters>")
     }
 
+    /// What common encoders write: JSONSerialization, Go, Gson, encodeURIComponent, Python's quote,
+    /// URLSearchParams, PHP and Go templates.
+    func testEscapingOfOtherEncodersIsRecognised() {
+        let text = "a<b>&'\"!/~1"
+        for quote in [#"a\u003cb\u003e\u0026'\"!/~1"#, #"a\u003Cb\u003E\u0026\u0027\"!\/~1"#,
+                      "a%3Cb%3E%26'%22!%2F~1", "a%3Cb%3E%26%27%22%21/~1", "a%3Cb%3E%26%27%22%21%2F%7E1",
+                      "a&lt;b&gt;&amp;&#039;&quot;!/~1", "a&lt;b&gt;&amp;&#39;&#34;!/~1", "a&#60;b&#x3E;&amp;&apos;&quot;!/~1"] {
+            assertRedacted([text], "Got \(quote).", "Got <11 characters>.", quote)
+        }
+        assertRedacted(["100%25 a&amp;b"], "Got 100%25 a&amp;b", "Got <14 characters>", "Typed with an escape in it")
+        assertRedacted(["12 = 100%"], "12 = 100% & 5%, \\u12 &#; &#x; &; %E3%81", "<9 characters> & 5%, \\u12 &#; &#x; &; %E3%81")
+    }
+
+    func testOrdinaryWordsAreRemovedInEscapedQuotes() {
+        for (open, close) in [("%22", "%22"), ("%27", "%27"), ("%E2%80%9C", "%E2%80%9D"), ("&quot;", "&quot;"),
+                              ("&#34;", "&#34;"), ("&#39;", "&#39;"), ("&apos;", "&apos;"),
+                              (#"\u0022"#, #"\u0022"#), (#"\u201c"#, #"\u201d"#)] {
+            assertRedacted(["password"], "a \(open)password\(close) b", "a \(open)<8 characters>\(close) b")
+        }
+        assertRedacted(["Sign In"], "%22sign%20in%22", "%22<7 characters>%22")
+    }
+
+    /// A server can quote the lines or columns of one text separately.
+    func testPartsOfATextWithLineBreaksAreRemoved() {
+        for separator in ["\n", "\r", "\r\n", "\t"] {
+            let redactor = SessionRedactor()
+            redactor.record(TypedText.events(inCommandData: Self.keyData("Ml9-first\(separator)Ml9-second")))
+            XCTAssertEqual(redactor.redact("Bad: 'Ml9-second', 'Ml9-first'"), "Bad: '<10 characters>', '<9 characters>'")
+        }
+        // Too short to be found on their own, but not together.
+        assertRedacted(["ab\nc1"], "Got ab\nc1", "Got <5 characters>")
+        assertRedacted(["a", "b", "\n", "c", "1", "2"], "Got abc12", "Got <5 characters>")
+    }
+
     func testTextInOtherScriptsIsRemoved() {
         assertRedacted(["müller1"], "Typed MU\u{0308}LLER1", "Typed <7 characters>")
         assertRedacted(["пароль7"], "Введено пароль7", "Введено <7 characters>")
@@ -269,6 +305,21 @@ final class TypedTextTests: XCTestCase {
         print("Redaction: \(worst) s for a repetitive message")
         XCTAssertLessThan(worst, 2)
         XCTAssertEqual(redacted, "<2000 characters, not shown because they repeat typed text too often>")
+
+        // Texts that begin like many places of the message, but are not there.
+        let similar = SessionRedactor()
+        similar.record((0..<1000).map { .text("abc-\($0)") } + [.text(secret)])
+        let unfavourable = seconds { redacted = similar.redact(String(repeating: "abc ", count: 5000) + secret) }
+        print("Redaction: \(unfavourable) s for a message similar to many texts")
+        XCTAssertLessThan(unfavourable, 0.5)
+        XCTAssertFalse(redacted.contains(secret))
+
+        let long = SessionRedactor()
+        long.record((0..<100).map { .text(String(repeating: "a", count: 5000) + "\($0)") })
+        let longTexts = seconds { redacted = long.redact(String(repeating: "a", count: 20_000)) }
+        print("Redaction: \(longTexts) s for long similar texts")
+        XCTAssertLessThan(longTexts, 0.5)
+        XCTAssertEqual(redacted, "<20000 characters, not shown because they repeat typed text too often>")
     }
 
     func testRefusalDoesNotRepeatWhatWasSent() throws {
@@ -427,7 +478,8 @@ final class TypedTextTests: XCTestCase {
 
 /// The event XCTest sends to testmanagerd for typing, built the way XCTest does.
 private struct KeyboardEvent {
-    enum Parts { case all, path, record }
+    /// `other` is an event with a path, created without the methods the SDK hooks to hide the text.
+    enum Parts { case all, path, record, other, none }
 
     let redacted: Bool
     let name: String
@@ -445,6 +497,14 @@ private struct KeyboardEvent {
                   let method = class_getInstanceMethod(cls, NSSelectorFromString(selector)) else { return nil }
             let implementation = unsafeBitCast(method_getImplementation(method), to: type)
             return call(instance, NSSelectorFromString(selector), implementation).takeUnretainedValue()
+        }
+
+        guard parts != .none else { return nil }
+        guard parts != .other else {
+            let other = (NSClassFromString("XCSynthesizedEventRecord") as? NSObject.Type)?.init()
+            let path = new("XCPointerEventPath", "initForTextInput", InitPath.self, { $2($0, $1) })
+            _ = other?.perform(NSSelectorFromString("addPointerEventPath:"), with: path)
+            return nil
         }
 
         let record = parts == .path ? nil : new(

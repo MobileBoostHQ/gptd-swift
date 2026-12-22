@@ -65,10 +65,11 @@ enum TypedText {
 /// - One or two characters are never replaced on their own.
 ///
 /// Pieces typed one after another also match when they appear joined, so a code typed one digit
-/// per command is found. Matching ignores case and covers JSON, URL and HTML escaping.
+/// per command is found, and each line of a text also matches alone. Matching ignores case. The
+/// message is searched as it is and in each way `Reading.all` can unescape it.
 ///
 /// The cost per message is limited: only the latest `maxPieces` pieces are kept, and a message that
-/// repeats them so often that checking it would take long is replaced as a whole.
+/// takes more than `Budget.limit` to check is replaced as a whole.
 final class SessionRedactor {
     private let apiKey: String
     private let lock = NSLock()
@@ -81,8 +82,6 @@ final class SessionRedactor {
 
     /// How many typed pieces are remembered, the latest ones.
     static let maxPieces = 1000
-    /// How many places in one message are compared with the typed pieces.
-    private static let maxComparisons = 20_000
 
     init(apiKey: String = "") {
         self.apiKey = apiKey
@@ -125,8 +124,7 @@ final class SessionRedactor {
     var longestQuote: Int {
         lock.lock()
         defer { lock.unlock() }
-        // The longest escapes are "&quot;" for one byte and "\u00fc" for one UTF-16 unit.
-        return 6 * [typed.joined(), edited.joined(), apiKey].map(\.utf8.count).max()!
+        return Reading.longestEscape * [typed.joined(), edited.joined(), apiKey].map(\.utf8.count).max()!
     }
 
     func redact(_ message: String) -> String {
@@ -134,148 +132,121 @@ final class SessionRedactor {
         var sequences = typed == edited ? [typed] : [typed, edited]
         lock.unlock()
 
+        // The lines and columns of a text can be quoted separately.
+        sequences += sequences
+            .filter { $0.contains { $0.contains(where: Self.isBreak) } }
+            .map { $0.flatMap { $0.split(whereSeparator: Self.isBreak).map(String.init) } }
         // A text typed with a space around it is usually quoted without.
         sequences += Set(sequences.joined())
             .map { ($0, $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { $0.0 != $0.1 }
             .map { [$0.1] }
 
-        var found: [(range: Range<String.Index>, replacement: String)] = []
-        var comparisons = Self.maxComparisons
-        // An escaped text can only be there if the message has the character that starts an escape.
-        let encodings = Self.encodings.filter { $0.marks.isEmpty || message.contains(where: $0.marks.contains) }
-        if apiKey.count >= Self.minimumKeyLength {
-            for encoding in encodings {
-                found += Self.ranges(of: encoding.encode(apiKey), in: message, comparisons: &comparisons)
-                    .map { ($0, "<API key>") }
+        let units = Array(message.utf16)
+        let texts = sequences.flatMap(Self.spellings)
+        let key = Reading.fold(Array(apiKey.utf16))
+        var budget = Budget()
+        var found: [Match] = []
+        for reading in Reading.all(of: units) {
+            if apiKey.count >= Self.minimumKeyLength {
+                found += reading.places(of: key, budget: &budget)
+                    .map { Match(range: reading.source(of: $0..<$0 + key.count), replacement: "<API key>") }
+            }
+            for text in texts {
+                found += Self.matches(of: text.pieces, folded: text.folded, in: reading, budget: &budget)
             }
         }
-        let beginnings = Self.triples(in: message)
-        for sequence in sequences {
-            var tried: [[String]] = []
-            for encoding in encodings {
-                let encoded = sequence.map(encoding.encode)
-                if tried.contains(encoded) { continue }
-                tried.append(encoded)
-                found += Self.matches(of: sequence, encoded: encoded, in: message, beginnings: beginnings,
-                                      comparisons: &comparisons)
-            }
-        }
-        guard comparisons > 0 else {
+        // What was not compared may be a typed text.
+        guard !budget.isExceeded else {
             return "<\(message.count) characters, not shown because they repeat typed text too often>"
         }
-        return Self.replace(found, in: message)
+        return Self.replace(found, in: units)
     }
 
     // MARK: - Matching
 
+    private struct Match {
+        let range: Range<Int>
+        let replacement: String
+    }
+
     private static let minimumKeyLength = 6
     /// Shorter texts are never replaced on their own.
     private static let minimumLength = 3
-    private static let quotes: Set<Character> = ["'", "\"", "`", "“", "”", "‘", "’", "«", "»",
-                                                 "「", "」", "『", "』", "《", "》"]
+    private static let quotes: Set<Unicode.Scalar> = ["'", "\"", "`", "“", "”", "‘", "’", "«", "»",
+                                                      "「", "」", "『", "』", "《", "》"]
 
-    private static func ranges(of text: String,
-                               in message: String,
-                               comparisons: inout Int) -> [Range<String.Index>] {
-        guard !text.isEmpty else { return [] }
-        var ranges: [Range<String.Index>] = []
-        var start = message.startIndex
-        while start < message.endIndex, comparisons > 0,
-              let range = message.range(of: text, options: .caseInsensitive, range: start..<message.endIndex) {
-            comparisons -= 1
-            ranges.append(range)
-            start = message.index(after: range.lowerBound)
+    private static func isBreak(_ character: Character) -> Bool {
+        character.isNewline || character == "\t"
+    }
+
+    /// The pieces ready to be compared, also with accents as one or as separate characters.
+    private static func spellings(of pieces: [String]) -> [(pieces: [String], folded: [[UInt16]])] {
+        var spellings = [pieces]
+        if !pieces.allSatisfy({ $0.utf8.allSatisfy { $0 < 0x80 } }) {
+            spellings.append(pieces.map(\.precomposedStringWithCanonicalMapping))
+            spellings.append(pieces.map(\.decomposedStringWithCanonicalMapping))
         }
-        return ranges
+        return spellings.map { ($0, $0.map { Reading.fold(Array($0.utf16)) }) }
     }
 
     /// Finds each piece, together with the next ones if it is too short to be replaced alone, then
     /// follows the pieces typed after it for as long as they continue the message, and keeps the
     /// longest stretch that should be replaced.
     private static func matches(of pieces: [String],
-                                encoded: [String],
-                                in message: String,
-                                beginnings: Set<UInt64>,
-                                comparisons: inout Int) -> [(Range<String.Index>, String)] {
-        var found: [(Range<String.Index>, String)] = []
-        var known: [String: [Range<String.Index>]] = [:]
+                                folded: [[UInt16]],
+                                in reading: Reading,
+                                budget: inout Budget) -> [Match] {
+        var found: [Match] = []
         for first in pieces.indices {
-            var shortest = ""
-            var encodedShortest = ""
-            var following = first
+            var shortest = pieces[first]
+            var foldedShortest = folded[first]
+            var following = first + 1
             while following < pieces.endIndex, shortest.count < minimumLength {
                 shortest += pieces[following]
-                encodedShortest += encoded[following]
+                foldedShortest += folded[following]
                 following += 1
             }
             guard shortest.count >= minimumLength else { break }
-            // Searching is slow, and hardly any piece appears in a given message.
-            guard triples(in: String(encodedShortest.prefix(minimumLength))).isSubset(of: beginnings) else { continue }
 
-            let starts = known[encodedShortest]
-                ?? ranges(of: encodedShortest, in: message, comparisons: &comparisons)
-            known[encodedShortest] = starts
-            for start in starts {
+            for start in reading.places(of: foldedShortest, budget: &budget) {
                 var joined = shortest
-                var end = start.upperBound
+                var end = start + foldedShortest.count
                 var next = following
-                var longest: (Range<String.Index>, String)?
-                while comparisons > 0 {
-                    comparisons -= 1
-                    if shouldReplace(joined, at: start.lowerBound..<end, in: message) {
-                        longest = (start.lowerBound..<end, TypedText.placeholder(count: joined.count))
+                var longest: Match?
+                while budget.spend(Budget.step + end - start) {
+                    if shouldReplace(joined, at: start..<end, in: reading) {
+                        longest = Match(range: reading.source(of: start..<end),
+                                        replacement: TypedText.placeholder(count: joined.count))
                     }
-                    guard next < pieces.endIndex,
-                          let range = message.range(of: encoded[next],
-                                                    options: [.caseInsensitive, .anchored],
-                                                    range: end..<message.endIndex) else { break }
-                    end = range.upperBound
+                    guard next < pieces.endIndex, reading.contains(folded[next], at: end) else { break }
+                    end += folded[next].count
                     joined += pieces[next]
                     next += 1
                 }
                 if let longest { found.append(longest) }
             }
+            if budget.isExceeded { break }
         }
         return found
     }
 
-    /// All runs of three UTF-16 units, with case and composition evened out like the search does.
-    private static func triples(in text: String) -> Set<UInt64> {
-        let folded = text.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
-        var triples: Set<UInt64> = []
-        var last: UInt64 = 0
-        for (index, unit) in folded.utf16.enumerated() {
-            last = (last << 16 | UInt64(unit)) & 0xFFFF_FFFF_FFFF
-            if index >= 2 { triples.insert(last) }
-        }
-        return triples
-    }
-
-    private static func shouldReplace(_ text: String, at range: Range<String.Index>, in message: String) -> Bool {
-        guard text.count >= minimumLength else { return false }
-        let before = message[..<range.lowerBound].last
-        let after = message[range.upperBound...]
+    private static func shouldReplace(_ text: String, at range: Range<Int>, in reading: Reading) -> Bool {
+        let before = reading.scalar(before: range.lowerBound)
+        let after = reading.scalar(at: range.upperBound)
         if isOrdinary(text) {
-            // The closing quote may be escaped: \"password\"
-            let closing = after.first == "\\" ? after.dropFirst().first : after.first
-            return before.map(quotes.contains) == true && closing.map(quotes.contains) == true
+            return before.map(quotes.contains) == true && after.map(quotes.contains) == true
         }
         let isShort = text.count == minimumLength
         guard isShort || isNumber(text) else { return true }
-        func continues(_ character: Character?) -> Bool {
-            character.map { $0.isNumber || (isShort && $0.isLetter) } ?? false
+        func continues(_ scalar: Unicode.Scalar?) -> Bool {
+            scalar.map(Character.init).map { $0.isNumber || (isShort && $0.isLetter) } ?? false
         }
-        return (!continues(before) || endsWithEscape(message[..<range.lowerBound])) && !continues(after.first)
+        return !continues(before) && !continues(after)
     }
 
     private static func isNumber(_ text: String) -> Bool {
         text.contains(where: \.isNumber) && text.allSatisfy { $0.isNumber || " -.,:/()+".contains($0) }
-    }
-
-    /// In "%201234" and "\n123" what precedes the number is a space and a line break.
-    private static func endsWithEscape(_ text: Substring) -> Bool {
-        text.suffix(6).range(of: #"(%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[nrt])$"#, options: .regularExpression) != nil
     }
 
     private static func isOrdinary(_ text: String) -> Bool {
@@ -298,69 +269,19 @@ final class SessionRedactor {
         }
     }
 
-    private static func replace(_ found: [(range: Range<String.Index>, replacement: String)],
-                                in message: String) -> String {
-        var result = ""
-        var position = message.startIndex
+    private static func replace(_ found: [Match], in message: [UInt16]) -> String {
+        var result: [UInt16] = []
+        var position = 0
         // At the same start the longer one wins; whatever overlaps it is covered by it.
         let ordered = found.sorted {
             ($0.range.lowerBound, $1.range.upperBound) < ($1.range.lowerBound, $0.range.upperBound)
         }
         for match in ordered where match.range.upperBound > position {
             if match.range.lowerBound >= position {
-                result += message[position..<match.range.lowerBound] + match.replacement
+                result += message[position..<match.range.lowerBound] + Array(match.replacement.utf16)
             }
             position = match.range.upperBound
         }
-        return result + message[position...]
-    }
-
-    // MARK: - Escaping
-
-    /// Each works character by character, so encoded pieces can be joined like the pieces.
-    /// `marks` holds the characters an escape starts with.
-    private static let encodings: [(marks: String, encode: (String) -> String)] = [
-        ("", { $0 }),
-        ("\\", { json($0, asciiOnly: false) }),
-        ("\\", { json($0, asciiOnly: true) }),
-        ("\\", { json($0, asciiOnly: false, escapesSlash: true) }),
-        ("\\", { json($0, asciiOnly: true, escapesSlash: true) }),
-        ("%", { percent($0, allowed: unreserved) }),
-        ("%", { percent($0, allowed: .urlQueryAllowed) }),
-        ("%+", { percent($0, allowed: unreserved).replacingOccurrences(of: "%20", with: "+") }),
-        ("&", { html($0, apostrophe: "&#39;") }),
-        ("&", { html($0, apostrophe: "&#x27;") })
-    ]
-
-    private static let unreserved = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-
-    private static func percent(_ text: String, allowed: CharacterSet) -> String {
-        text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text
-    }
-
-    private static func html(_ text: String, apostrophe: String) -> String {
-        text.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: apostrophe)
-    }
-
-    /// Escaping a slash is optional in JSON. JSONSerialization and PHP do it.
-    private static func json(_ text: String, asciiOnly: Bool, escapesSlash: Bool = false) -> String {
-        text.unicodeScalars.map { scalar -> String in
-            switch scalar {
-            case "\"": return "\\\""
-            case "\\": return "\\\\"
-            case "\n": return "\\n"
-            case "\r": return "\\r"
-            case "\t": return "\\t"
-            case "/" where escapesSlash: return "\\/"
-            case _ where asciiOnly && !scalar.isASCII:
-                return String(scalar).utf16.map { String(format: "\\u%04x", $0) }.joined()
-            default: return String(scalar)
-            }
-        }.joined()
+        return String(decoding: result + message[position...], as: UTF16.self)
     }
 }

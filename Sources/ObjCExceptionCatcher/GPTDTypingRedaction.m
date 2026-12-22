@@ -5,6 +5,7 @@
 @interface GPTDTypingScope : NSObject
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic) BOOL rewroteTitle;
+@property (nonatomic) BOOL createdEvent;
 @property (nonatomic) BOOL redactedEvent;
 @property (nonatomic) BOOL namedEvent;
 @end
@@ -97,6 +98,7 @@ static TypeTextIMP sOriginalTypeText = NULL;
 static void gptd_typeText(id self, SEL _cmd, NSString *text, double offset,
                           unsigned long long speed, BOOL shouldRedact) {
     GPTDTypingScope *scope = GPTDCurrentScope();
+    scope.createdEvent = YES;
     scope.redactedEvent = YES;
     sOriginalTypeText(self, _cmd, text, offset, speed, shouldRedact || scope != nil);
 }
@@ -112,9 +114,21 @@ static __attribute__((ns_returns_retained)) id gptd_initRecord(__attribute__((ns
                                                                 NSString *name,
                                                                 unsigned long long displayID,
                                                                 long long orientation) {
-    GPTDCurrentScope().namedEvent = YES;
+    GPTDTypingScope *scope = GPTDCurrentScope();
+    scope.createdEvent = YES;
+    scope.namedEvent = YES;
     BOOL found = NO;
     return sOriginalInitRecord(self, _cmd, GPTDTitleWithoutTypedText(name, &found), displayID, orientation);
+}
+
+typedef void (*AddPathIMP)(id, SEL, id);
+static AddPathIMP sOriginalAddPath = NULL;
+
+/// Changes nothing. Every event needs a path, so this notices one that was not created through the
+/// two methods above.
+static void gptd_addPath(id self, SEL _cmd, id path) {
+    GPTDCurrentScope().createdEvent = YES;
+    sOriginalAddPath(self, _cmd, path);
 }
 
 #pragma mark - Installation
@@ -170,7 +184,13 @@ static BOOL GPTDInstallTypingRedaction(void) {
             method_setImplementation(initRecord, (IMP)gptd_initRecord);
         }
 
-        complete = setTitle && addAttachment && typeText && initRecord;
+        Method addPath = GPTDFindMethod(@"XCSynthesizedEventRecord", @"addPointerEventPath:", "@");
+        if (addPath) {
+            sOriginalAddPath = (AddPathIMP)method_getImplementation(addPath);
+            method_setImplementation(addPath, (IMP)gptd_addPath);
+        }
+
+        complete = setTitle && addAttachment && typeText && initRecord && addPath;
     });
     return complete;
 }
@@ -188,5 +208,7 @@ BOOL GPTDTypeWithoutRecordingText(NSString *text, NS_NOESCAPE void (^block)(void
     } @finally {
         threadDictionary[kScopeKey] = previous; // nil removes the entry
     }
-    return complete && scope.rewroteTitle && scope.redactedEvent && scope.namedEvent;
+    // Without keyboard focus XCTest gives up before it creates an event, so nothing was typed.
+    BOOL hidden = scope.rewroteTitle && scope.redactedEvent && scope.namedEvent;
+    return complete && (hidden || !scope.createdEvent);
 }
