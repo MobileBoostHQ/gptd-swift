@@ -221,6 +221,31 @@ let gptDriver = GptDriver(
 
 That is faster and is how the SDK behaved before this setting existed, but it is also what causes the dropped characters described above.
 
+### What reaches your logs
+
+The SDK does not write the text it types into your app to the system log, to test activity names or to errors, because it can be a password or a one-time code. You see its length instead:
+
+```
+t =    21.40s GPTDriver Typing Text: <12 characters>⏎
+```
+
+XCTest records typing in an activity of its own ("Type '...' into ..."), and the SDK replaces the text there in the same way while it types. Two things stay outside its control:
+
+- Text that your own code types, for example in a `nativeAction`, is recorded by XCTest as usual.
+- What is visible on screen can be recorded: screenshots and screen recordings show it, and XCTest's own diagnostics can include the contents of ordinary text fields. Secure text fields only show dots.
+
+The commands and assertions you pass to the SDK do appear in full, since they are what makes a log readable. If yours contain values that must not reach a CI log, turn that off:
+
+```swift
+let gptDriver = GptDriver(
+    apiKey: "YOUR_API_KEY",
+    nativeApp: app,
+    logCommandText: false
+)
+```
+
+Commands and assertions are then shown by their length as well, in the log, in activity names and in the error of a failed assertion. They are still sent to the backend and shown in the session recording. When a step fails, the error you catch still carries the backend's explanation, which may refer to the command.
+
 ### Caching
 
 Pass a `CachingMode` to reuse previously recorded interactions instead of querying the AI on every step:
