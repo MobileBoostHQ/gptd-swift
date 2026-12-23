@@ -1,0 +1,35 @@
+# UI tests that need an app to type into, which a Swift package cannot host.
+# Run from this folder:
+#   xcodegen
+#   xcodebuild test -project HostedUITests.xcodeproj -scheme HostedUITests \
+#     -destination 'platform=iOS Simulator,name=<simulator>'
+name: HostedUITests
+options:
+  bundleIdPrefix: io.mobileboost.gptd-swift
+  deploymentTarget:
+    iOS: "15.0"
+packages:
+  gptd-swift:
+    path: ../..
+settings:
+  GENERATE_INFOPLIST_FILE: YES
+targets:
+  TypingApp:
+    type: application
+    platform: iOS
+    sources: [App]
+  TypingUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: TypingApp
+      - package: gptd-swift
+schemes:
+  HostedUITests:
+    build:
+      targets:
+        TypingApp: all
+        TypingUITests: [test]
+    test:
+      targets: [TypingUITests]

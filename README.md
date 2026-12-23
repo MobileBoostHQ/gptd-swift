@@ -221,6 +221,52 @@ let gptDriver = GptDriver(
 
 That is faster and is how the SDK behaved before this setting existed, but it is also what causes the dropped characters described above.
 
+### What reaches your logs
+
+**If a command contains a secret, pass `logCommandText: false`.** Commands and assertions are shown in full by default, in the system log and in test activity names, because they are what makes a log readable:
+
+```swift
+let gptDriver = GptDriver(
+    apiKey: "YOUR_API_KEY",
+    nativeApp: app,
+    logCommandText: false
+)
+```
+
+Logs, activity names and the error of a failed assertion then show their length instead. They are still sent to the backend and shown in the session recording. When a step fails, the error you catch still carries the backend's explanation, which may quote the command.
+
+The text the SDK types is shown by its length, whatever `logCommandText` is:
+
+```
+t =    21.40s GPTDriver Typing Text: <12 characters>⏎
+```
+
+Text that comes back from the server, and log lines and activity names written after typing, are searched for what the session typed, commands and assertions included. This is best effort:
+
+- One or two ordinary words are only replaced inside quotes. Otherwise typing "password" would make "Could not find the password field" unreadable. A password that is a plain word can therefore stay visible in a message that does not quote it.
+- A number is not replaced inside a longer number: showing "51234567" as "5<4 characters>67" would say which digits were typed. A typed number therefore stays visible where other digits directly precede or follow it.
+- One or two characters are never replaced on their own.
+- A text is also found with one level of escaping: JSON (`\"`, `\/`, `\n`, `\u003c`), URL (`%40`, and `+` for a space) or HTML (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and numbers such as `&#39;`). Other HTML names, several levels (JSON inside JSON), a mix of them within one text, and other encodings such as Base64 are not recognised.
+- A text that the message shortens or splits ("1234 5678" for "12345678") is not recognised. The lines of a text with line breaks or tabs are also found separately.
+- The latest 1,000 typed pieces are remembered. A message that takes too long to check, because much of it resembles them, is replaced as a whole.
+- Typed text is forgotten when the same driver starts a new session. A later message that repeats text from the previous session shows it.
+
+XCTest records typing itself, in an activity ("Type '...' into ..."), in an attachment of a failing test and in the system log. While the SDK types, it hooks XCTest to hide the text there too. The hooks rely on XCTest internals. If an Xcode version changes them, typing still works, the text may be recorded again, and the test log shows a "GPTDriver Warning" activity, once per session. Two changes go unnoticed: if XCTest attaches its record of the typing in another way, or creates the keyboard event without any of the methods the SDK knows.
+
+If the hooks get in your way, switch them off with the environment variable `GPTDRIVER_DISABLE_TYPING_HOOKS=1` in the test runner. They are then never installed, and XCTest records typed text as usual. From the command line, `xcodebuild` passes on variables with this prefix:
+
+```
+TEST_RUNNER_GPTDRIVER_DISABLE_TYPING_HOOKS=1 xcodebuild test ...
+```
+
+The SDK does not hide:
+
+- Text that your own code types, for example in a `nativeAction`.
+- Taps. Logs and activity names show where the SDK taps, so the taps on an on-screen PIN pad can be read as digits.
+- The logs of the Appium server, if you use one. It receives the text to type and may log it.
+- What is sent to the backend. Commands and assertions are sent in full, also with `logCommandText: false`, and so are the commands reported for a successful `nativeAction`. The session shows them.
+- What is on screen. Screenshots and screen recordings show it, and XCTest's own diagnostics can include the contents of ordinary text fields. iOS masks secure text fields, but can show the last typed character for a moment.
+
 ### Caching
 
 Pass a `CachingMode` to reuse previously recorded interactions instead of querying the AI on every step:

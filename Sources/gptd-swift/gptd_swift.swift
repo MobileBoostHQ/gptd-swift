@@ -18,7 +18,7 @@ private let sdkLanguage = "Swift"
 /// from package metadata at runtime (importlib.metadata, package.json, BuildConfig); a Swift
 /// package has no runtime equivalent, so this constant is the only source, and a constant that
 /// drifts from the tag reports a version nobody shipped.
-private let sdkVersion = "1.14.0"
+private let sdkVersion = "1.15.0"
 
 /// The SDK's own identity, merged over caller metadata so neither key can be misreported.
 private let sdkIdentity = ["language": sdkLanguage, "version": sdkVersion]
@@ -229,28 +229,54 @@ extension Collection {
     }
 }
 
+/// `key=value` pairs for a log line. Only strings can quote something, so only they are redacted.
+private func describeMetadata(_ metadata: [String: Any], redact: (String) -> String) -> String {
+    metadata
+        .map { key, value in
+            if let text = value as? String { return "\(key)=\(redact(text))" }
+            return "\(key)=\(value)"
+        }
+        .sorted()
+        .joined(separator: ", ")
+}
+
 class NativeActionExecutor {
-    let app: XCUIApplication
+    /// Resolved on first use, because XCUIApplication cannot be created outside a UI test.
+    private(set) lazy var app = makeApp()
+    private let makeApp: () -> XCUIApplication
     private let logger: Logger
     private let sessionIdProvider: () -> String?
     private let charactersPerSecond: Int?
+    /// Whether XCTest's internals are hooked while typing, see `hidesTypingFromXCTest(environment:)`.
+    private let hidesTypingFromXCTest: Bool
+    private let redactor: SessionRedactor
+    /// Replaceable so tests can type and read activity names without an app to type into.
+    private let typeText: ((String) -> Void)?
+    private let recordActivity: (String) -> Void
 
-    init(app: XCUIApplication,
+    init(app: @autoclosure @escaping () -> XCUIApplication,
          logger: Logger,
          sessionIdProvider: @escaping () -> String?,
-         charactersPerSecond: Int?) {
-        self.app = app
+         charactersPerSecond: Int?,
+         hidesTypingFromXCTest: Bool = NativeActionExecutor.hidesTypingFromXCTest(),
+         redactor: SessionRedactor = SessionRedactor(),
+         typeText: ((String) -> Void)? = nil,
+         recordActivity: @escaping (String) -> Void = { name in
+             XCTContext.runActivity(named: name) { _ in }
+         }) {
+        self.makeApp = app
         self.logger = logger
         self.sessionIdProvider = sessionIdProvider
         self.charactersPerSecond = charactersPerSecond
+        self.hidesTypingFromXCTest = hidesTypingFromXCTest
+        self.redactor = redactor
+        self.typeText = typeText
+        self.recordActivity = recordActivity
     }
     
     private func log(_ level: GPTLogLevel, _ message: String, metadata: [String: Any] = [:]) {
         let sessionId = sessionIdProvider() ?? "no-session"
-        let metadataString = metadata
-            .map { "\($0.key)=\($0.value)" }
-            .sorted()
-            .joined(separator: ", ")
+        let metadataString = describeMetadata(metadata, redact: redactor.redact)
         if metadataString.isEmpty {
             logger.log(level: level.osLogType, "[gptd-session:\(sessionId)] \(message, privacy: .public)")
         } else {
@@ -548,38 +574,70 @@ class NativeActionExecutor {
     /// instead of deleting a character. Any WebDriver key we cannot translate is dropped rather
     /// than typed, so an unhandled key inserts nothing instead of a stray glyph.
     ///
-    /// - Returns: the string to type, and a human-readable form of it for logs and test activities,
-    ///   since the typed string is mostly invisible control characters.
+    /// - Returns: the string to type, and a description of it for logs and test activities. The
+    ///   description names the special keys but only counts the characters between them, because
+    ///   the text can be a password or a one-time code and logs outlive the test.
     private func translateWebDriverKeys(_ raw: String) -> (text: String, description: String) {
-        // U+E000...U+E05D covers the key codepoints reserved by the WebDriver specification.
-        let webDriverKeyCodepoints: ClosedRange<UInt32> = 0xE000...0xE05D
-
         var text = ""
         var description = ""
+        var uncounted = 0
+
+        func describeCharacters() {
+            guard uncounted > 0 else { return }
+            description.append(TypedText.placeholder(count: uncounted))
+            uncounted = 0
+        }
 
         for character in raw {
             switch character {
             case "\u{E003}":
                 text.append(XCUIKeyboardKey.delete.rawValue)
+                describeCharacters()
                 description.append("⌫")
             case "\u{E006}", "\u{E007}":
                 text.append("\n")
+                describeCharacters()
                 description.append("⏎")
             default:
-                if character.unicodeScalars.count == 1,
-                   let scalar = character.unicodeScalars.first,
-                   webDriverKeyCodepoints.contains(scalar.value) {
+                if TypedText.isWebDriverKey(character), let scalar = character.unicodeScalars.first {
                     log(.warning, "Dropping unsupported WebDriver key", metadata: [
                         "codepoint": String(format: "U+%04X", scalar.value)
                     ])
                     continue
                 }
                 text.append(character)
-                description.append(character)
+                uncounted += 1
             }
         }
+        describeCharacters()
 
         return (text, description)
+    }
+
+    /// The switch for the XCTest hooks. An environment variable rather than an option of the
+    /// driver, because the hooks are process wide and a CI job can set it without a code change.
+    static func hidesTypingFromXCTest(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        !["1", "true", "yes"].contains(environment["GPTDRIVER_DISABLE_TYPING_HOOKS"]?.lowercased() ?? "")
+    }
+
+    /// Types without XCTest recording the text in its own activity and in the system log, unless
+    /// that is switched off, in which case XCTest is left untouched.
+    @MainActor
+    private func type(_ text: String) {
+        let typeText = self.typeText ?? { self.app.typeText($0) }
+        guard hidesTypingFromXCTest else {
+            typeText(text)
+            return
+        }
+        let hidden = GPTDTypeWithoutRecordingText(text) { typeText(text) }
+        if !hidden && redactor.shouldWarnAboutTyping() {
+            let warning = "This version of XCTest may record typed text in its own activities and logs"
+            log(.warning, warning)
+            // The system log does not reach the CI log of a physical device, activities do.
+            recordActivity("GPTDriver Warning: \(warning)")
+        }
     }
 
     private func executeKeyActions(_ actions: [WebDriverAction], cacheHit: Bool) async {
@@ -612,9 +670,13 @@ class NativeActionExecutor {
 
         guard let charactersPerSecond = charactersPerSecond, charactersPerSecond > 0 else {
             await MainActor.run {
-                log(.info, "Typing text", metadata: ["text": textDescription, "cacheHit": cacheHit])
-                XCTContext.runActivity(named: "GPTDriver Typing Text: \(textDescription)\(cacheLabel)") { _ in }
-                self.app.typeText(text)
+                log(.info, "Typing text", metadata: [
+                    "text": textDescription,
+                    "cacheHit": cacheHit,
+                    "characterCount": text.count
+                ])
+                self.recordActivity("GPTDriver Typing Text: \(textDescription)\(cacheLabel)")
+                self.type(text)
             }
             return
         }
@@ -627,13 +689,13 @@ class NativeActionExecutor {
                 "charactersPerSecond": charactersPerSecond,
                 "characterCount": text.count
             ])
-            XCTContext.runActivity(named: "GPTDriver Typing Text: \(textDescription)\(cacheLabel)") { _ in }
+            self.recordActivity("GPTDriver Typing Text: \(textDescription)\(cacheLabel)")
         }
 
         let lastIndex = text.count - 1
         for (index, character) in text.enumerated() {
             await MainActor.run {
-                self.app.typeText(String(character))
+                self.type(String(character))
             }
             if index < lastIndex {
                 do {
@@ -867,7 +929,11 @@ public class GptDriver {
     private let charactersPerSecond: Int?
     private let metadata: [String: String]
     private let excludeFromBaseline: Bool
+    private let logCommandText: Bool
     private var stepCounter: Int = 1
+
+    /// Knows what this session has typed so far, to remove it from log lines and server messages.
+    private let redactor: SessionRedactor
     
     /// Optional callback that is invoked when a new session is created.
     /// Use this to capture the session URL for logging, attachments, or custom handling.
@@ -896,10 +962,7 @@ public class GptDriver {
     
     private func log(_ level: GPTLogLevel, _ message: String, metadata: [String: Any] = [:]) {
         let sessionId = gptDriverSessionId ?? "no-session"
-        let metadataString = metadata
-            .map { "\($0.key)=\($0.value)" }
-            .sorted()
-            .joined(separator: ", ")
+        let metadataString = describeMetadata(metadata, redact: redactor.redact)
         if metadataString.isEmpty {
             structuredLogger.log(level: level.osLogType, "[gptdriver][session:\(sessionId)] \(message, privacy: .public)")
         } else {
@@ -920,7 +983,8 @@ public class GptDriver {
                   logNativeExecutions: Bool = true,
                   charactersPerSecond: Int? = 10,
                   metadata: [String: String] = [:],
-                  excludeFromBaseline: Bool = false) {
+                  excludeFromBaseline: Bool = false,
+                  logCommandText: Bool = true) {
         self.apiKey = apiKey
         self.appiumServerUrl = appiumServerUrl
         self.deviceName = deviceName
@@ -934,6 +998,8 @@ public class GptDriver {
         self.charactersPerSecond = charactersPerSecond
         self.metadata = metadata
         self.excludeFromBaseline = excludeFromBaseline
+        self.logCommandText = logCommandText
+        self.redactor = SessionRedactor(apiKey: apiKey)
 
         if appiumServerUrl == nil {
             self.nativeApp = nativeApp ?? XCUIApplication()
@@ -965,6 +1031,10 @@ public class GptDriver {
     ///     replay, whatever status it ends in. It still replays an existing baseline when `cachingMode` is set.
     ///     Use it for exploratory or experimental runs of a test that should not replace its recorded steps.
     ///     Defaults to `false`.
+    ///   - logCommandText: Defaults to `true`, which shows commands and assertions in full in the system log and
+    ///     in test activity names. Set it to `false` when they contain a secret, e.g. `"Log in with password ..."`:
+    ///     logs, activity names and the error of a failed assertion then show their length instead. They are still
+    ///     sent to the backend and shown in the session recording.
     public convenience init(apiKey: String,
                             nativeApp: XCUIApplication = XCUIApplication(),
                             cachingMode: CachingMode = .none,
@@ -973,8 +1043,9 @@ public class GptDriver {
                             logNativeExecutions: Bool = true,
                             charactersPerSecond: Int? = 10,
                             metadata: [String: String] = [:],
-                            excludeFromBaseline: Bool = false) {
-        self.init(apiKey: apiKey, appiumServerUrl: nil, deviceName: nil, platform: nil, platformVersion: nil, nativeApp: nativeApp, cachingMode: cachingMode, testId: testId, additionalUserContext: additionalUserContext, logNativeExecutions: logNativeExecutions, charactersPerSecond: charactersPerSecond, metadata: metadata, excludeFromBaseline: excludeFromBaseline)
+                            excludeFromBaseline: Bool = false,
+                            logCommandText: Bool = true) {
+        self.init(apiKey: apiKey, appiumServerUrl: nil, deviceName: nil, platform: nil, platformVersion: nil, nativeApp: nativeApp, cachingMode: cachingMode, testId: testId, additionalUserContext: additionalUserContext, logNativeExecutions: logNativeExecutions, charactersPerSecond: charactersPerSecond, metadata: metadata, excludeFromBaseline: excludeFromBaseline, logCommandText: logCommandText)
     }
     
     /// Initializes GptDriver for execution via a remote Appium server.
@@ -1003,6 +1074,10 @@ public class GptDriver {
     ///     replay, whatever status it ends in. It still replays an existing baseline when `cachingMode` is set.
     ///     Use it for exploratory or experimental runs of a test that should not replace its recorded steps.
     ///     Defaults to `false`.
+    ///   - logCommandText: Defaults to `true`, which shows commands and assertions in full in the system log and
+    ///     in test activity names. Set it to `false` when they contain a secret, e.g. `"Log in with password ..."`:
+    ///     logs, activity names and the error of a failed assertion then show their length instead. They are still
+    ///     sent to the backend and shown in the session recording.
     public convenience init(apiKey: String,
                             appiumServerUrl: URL,
                             deviceName: String,
@@ -1014,14 +1089,39 @@ public class GptDriver {
                             logNativeExecutions: Bool = true,
                             charactersPerSecond: Int? = 10,
                             metadata: [String: String] = [:],
-                            excludeFromBaseline: Bool = false) {
-        self.init(apiKey: apiKey, appiumServerUrl: appiumServerUrl, deviceName: deviceName, platform: platform, platformVersion: platformVersion, nativeApp: nil, cachingMode: cachingMode, testId: testId, additionalUserContext: additionalUserContext, logNativeExecutions: logNativeExecutions, charactersPerSecond: charactersPerSecond, metadata: metadata, excludeFromBaseline: excludeFromBaseline)
+                            excludeFromBaseline: Bool = false,
+                            logCommandText: Bool = true) {
+        self.init(apiKey: apiKey, appiumServerUrl: appiumServerUrl, deviceName: deviceName, platform: platform, platformVersion: platformVersion, nativeApp: nil, cachingMode: cachingMode, testId: testId, additionalUserContext: additionalUserContext, logNativeExecutions: logNativeExecutions, charactersPerSecond: charactersPerSecond, metadata: metadata, excludeFromBaseline: excludeFromBaseline, logCommandText: logCommandText)
     }
     
     deinit {
         customURLSession.invalidateAndCancel()
     }
     
+    /// A command or assertion the way logs, activity names and errors show it. It can repeat what
+    /// the session typed earlier, which is never shown.
+    func loggable(_ commandText: String) -> String {
+        logCommandText ? redactor.redact(commandText) : TypedText.placeholder(count: commandText.count)
+    }
+
+    /// An error the way log lines show it. Its message can quote a command: the server's reason, or
+    /// whatever the caller's own code threw in a `nativeAction`.
+    func loggable(_ error: Error) -> String {
+        guard !logCommandText else { return error.localizedDescription }
+        switch error {
+        case GPTDriverError.executionFailed(let message):
+            return "GPT Driver execution failed: \(loggable(message))"
+        case GPTDriverError.creationFailed(let message):
+            return "GPT Driver session creation failed: \(loggable(message))"
+        case GPTDriverError.httpError(let statusCode, let path, let detail):
+            return "GPT Driver API returned HTTP \(statusCode) for \(path): \(loggable(detail))"
+        case is GPTDriverError, is URLError, is CancellationError:
+            return error.localizedDescription
+        default:
+            return "\(Swift.type(of: error)): \(loggable(error.localizedDescription))"
+        }
+    }
+
     // MARK: - Public Methods
     /// Executes a command using GPT Driver.
     /// - Parameters:
@@ -1049,7 +1149,7 @@ public class GptDriver {
         let currentStep = stepCounter
         stepCounter += 1
         
-        XCTContext.runActivity(named: "GPTDriver Execute: \(command)") { _ in }
+        XCTContext.runActivity(named: "GPTDriver Execute: \(loggable(command))") { _ in }
 
         var isDone = false
         var iteration = 1
@@ -1057,7 +1157,7 @@ public class GptDriver {
             let currentIteration = iteration
             log(.info, "Execute iteration started", metadata: [
                 "iteration": currentIteration,
-                "command": command,
+                "command": loggable(command),
                 "stepCounter": currentStep,
                 "caching_mode": effectiveCachingMode.rawValue
             ])
@@ -1102,10 +1202,10 @@ public class GptDriver {
                     guard let data = command.data, let value = data["value"] as? String else { return nil }
                     return value
                 }
-                let errorMessage = errorMessages.joined(separator: "; ")
+                let errorMessage = redactor.redact(errorMessages.joined(separator: "; "))
                 log(.error, "Execute iteration failed", metadata: [
                     "iteration": currentIteration,
-                    "errorMessage": errorMessage,
+                    "errorMessage": loggable(errorMessage),
                     "cache_hit": executeResponse.cache_hit
                 ])
                 throw GPTDriverError.executionFailed(errorMessage.isEmpty ? "GPT Driver execution failed" : errorMessage)
@@ -1169,7 +1269,7 @@ public class GptDriver {
                 } else {
                     log(.warning, "Native action threw ObjC exception",
                         metadata: ["exception": exception.name.rawValue,
-                                   "reason": exception.reason ?? "unknown"])
+                                   "reason": loggable(exception.reason ?? "unknown")])
                     nativeError = GPTDriverError.executionFailed(
                         "Native action exception: \(exception.name.rawValue) - \(exception.reason ?? "unknown")"
                     )
@@ -1209,7 +1309,7 @@ public class GptDriver {
             }
         } catch {
             log(.warning, "Failed to capture screenshot for native step", metadata: [
-                "error": error.localizedDescription
+                "error": loggable(error)
             ])
             return nil
         }
@@ -1223,8 +1323,8 @@ public class GptDriver {
             }
         } catch {
             log(.warning, "Failed to report native step", metadata: [
-                "command": command,
-                "error": error.localizedDescription
+                "command": loggable(command),
+                "error": loggable(error)
             ])
         }
     }
@@ -1253,7 +1353,7 @@ public class GptDriver {
         _ = try await postJson(to: requestUrl, jsonObject: requestBody)
 
         log(.info, "Native step reported", metadata: [
-            "command": command,
+            "command": loggable(command),
             "stepNumber": currentStep,
             "hasScreenshot": screenshotBase64 != nil
         ])
@@ -1275,22 +1375,22 @@ public class GptDriver {
                         cachingMode: CachingMode? = nil) throws {
         try ensureSession(timeout: timeout)
 
-        log(.info, "Native execute attempt", metadata: ["command": command])
+        log(.info, "Native execute attempt", metadata: ["command": loggable(command)])
         let screenshotBase64 = captureScreenshotForNativeStep()
-        let nativeError = runNativeAction("GPTDriver Native Execute: \(command)", nativeAction)
+        let nativeError = runNativeAction("GPTDriver Native Execute: \(loggable(command))", nativeAction)
 
         if let error = nativeError {
             log(.warning, "Native execute failed, falling back to AI", metadata: [
-                "command": command,
-                "nativeError": error.localizedDescription
+                "command": loggable(command),
+                "nativeError": loggable(error)
             ])
-            XCTContext.runActivity(named: "GPTDriver Native Failed, AI Fallback: \(command)") { _ in }
+            XCTContext.runActivity(named: "GPTDriver Native Failed, AI Fallback: \(loggable(command))") { _ in }
             try performSync(timeout: timeout) {
                 try await self._executeAsync(command, cachingMode: cachingMode)
             }
         } else {
-            log(.info, "Native execute succeeded", metadata: ["command": command])
-            XCTContext.runActivity(named: "GPTDriver Native Execute Succeeded: \(command)") { _ in }
+            log(.info, "Native execute succeeded", metadata: ["command": loggable(command)])
+            XCTContext.runActivity(named: "GPTDriver Native Execute Succeeded: \(loggable(command))") { _ in }
             logNativeStep(command: command, screenshotBase64: screenshotBase64)
         }
     }
@@ -1310,22 +1410,22 @@ public class GptDriver {
                        timeout: TimeInterval = 60) throws {
         try ensureSession(timeout: timeout)
 
-        log(.info, "Native assert attempt", metadata: ["assertion": assertion])
+        log(.info, "Native assert attempt", metadata: ["assertion": loggable(assertion)])
         let screenshotBase64 = captureScreenshotForNativeStep()
-        let nativeError = runNativeAction("GPTDriver Native Assert: \(assertion)", nativeAction)
+        let nativeError = runNativeAction("GPTDriver Native Assert: \(loggable(assertion))", nativeAction)
 
         if let error = nativeError {
             log(.warning, "Native assert failed, falling back to AI", metadata: [
-                "assertion": assertion,
-                "nativeError": error.localizedDescription
+                "assertion": loggable(assertion),
+                "nativeError": loggable(error)
             ])
-            XCTContext.runActivity(named: "GPTDriver Native Assert Failed, AI Fallback: \(assertion)") { _ in }
+            XCTContext.runActivity(named: "GPTDriver Native Assert Failed, AI Fallback: \(loggable(assertion))") { _ in }
             try performSync(timeout: timeout) {
                 try await self._assertAsync(assertion, maxRetries: maxRetries, retryDelay: retryDelay)
             }
         } else {
-            log(.info, "Native assert succeeded", metadata: ["assertion": assertion])
-            XCTContext.runActivity(named: "GPTDriver Native Assert Succeeded: \(assertion)") { _ in }
+            log(.info, "Native assert succeeded", metadata: ["assertion": loggable(assertion)])
+            XCTContext.runActivity(named: "GPTDriver Native Assert Succeeded: \(loggable(assertion))") { _ in }
             logNativeStep(command: assertionCommandLabel([assertion]), screenshotBase64: screenshotBase64)
         }
     }
@@ -1353,7 +1453,7 @@ public class GptDriver {
         if let error = nativeError {
             log(.warning, "Native assertBulk failed, falling back to AI", metadata: [
                 "count": assertions.count,
-                "nativeError": error.localizedDescription
+                "nativeError": loggable(error)
             ])
             XCTContext.runActivity(named: "GPTDriver Native AssertBulk Failed, AI Fallback") { _ in }
             try performSync(timeout: timeout) {
@@ -1391,7 +1491,7 @@ public class GptDriver {
         if let error = nativeError {
             log(.warning, "Native checkBulk failed, falling back to AI", metadata: [
                 "count": conditions.count,
-                "nativeError": error.localizedDescription
+                "nativeError": loggable(error)
             ])
             XCTContext.runActivity(named: "GPTDriver Native CheckBulk Failed, AI Fallback") { _ in }
             return try performSync(timeout: timeout) {
@@ -1508,6 +1608,7 @@ public class GptDriver {
         else {
             throw GPTDriverError.invalidResponse
         }
+        redactor.reset()
         let sessionURL = "https://app.mobileboost.io/gpt-driver/sessions/\(sessionId)"
         log(.notice, "Live Session View", metadata: ["sessionURL": sessionURL])
         print("[gptdriver] GPTDriver Live Session URL: \(sessionURL)")
@@ -1537,7 +1638,7 @@ public class GptDriver {
                         activity.add(linkAttachment)
                     } catch {
                         log(.warning, "Failed to persist live session link attachment",
-                            metadata: ["error": error.localizedDescription])
+                            metadata: ["error": loggable(error)])
                     }
 
                     try? FileManager.default.removeItem(at: fileURL)
@@ -1553,6 +1654,7 @@ public class GptDriver {
     private func processCommands(_ commands: [AppiumCommand], cacheHit: Bool) async throws {
         let cacheLabel = cacheHit ? " [cached]" : ""
         for command in commands {
+            redactor.record(TypedText.events(inCommandData: command.data))
             if let data = command.data,
                let actions = data["actions"] as? [[String: Any]],
                let firstAction = actions.first,
@@ -1576,7 +1678,8 @@ public class GptDriver {
                                                     sessionIdProvider: { [weak self] in
                                                         self?.gptDriverSessionId
                                                     },
-                                                    charactersPerSecond: charactersPerSecond)
+                                                    charactersPerSecond: charactersPerSecond,
+                                                    redactor: redactor)
                 if let data = command.data {
                     await executor.executeCommand(with: data, cacheHit: cacheHit)
                 } else {
@@ -1599,7 +1702,9 @@ public class GptDriver {
         return try await performRequestWithRetry(request: request)
     }
     
-    private func performRequestWithRetry(request: URLRequest, maxRetries: Int = 3) async throws -> Data {
+    private func performRequestWithRetry(request: URLRequest,
+                                         maxRetries: Int = 3,
+                                         mayEchoTyping: Bool = false) async throws -> Data {
         var lastError: Error?
         let path = request.url?.path ?? request.url?.absoluteString ?? "unknown"
         var retryBudget = Self.maxTotalRetryDelay
@@ -1638,11 +1743,11 @@ public class GptDriver {
                     continue
                 }
                 
-                let detail = Self.describeResponseBody(data)
+                let detail = Self.describeResponseBody(data, redactor: redactor, mayEchoTyping: mayEchoTyping)
                 log(.error, "Request refused by the API", metadata: [
                     "statusCode": httpResponse.statusCode,
                     "path": path,
-                    "detail": detail,
+                    "detail": loggable(detail),
                     "attempts": attempt + 1
                 ])
                 throw GPTDriverError.httpError(statusCode: httpResponse.statusCode,
@@ -1715,6 +1820,9 @@ public class GptDriver {
     
     private static let maxErrorDetailLength = 500
     
+    /// How much of a refusal body is searched for typed text.
+    private static let maxSearchedErrorLength = 20_000
+    
     private static let httpDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1763,21 +1871,61 @@ public class GptDriver {
     /// message in `detail`; anything else is passed through as text, truncated
     /// because a refusal body is occasionally an HTML page from a proxy rather
     /// than one of ours.
-    static func describeResponseBody(_ data: Data) -> String {
+    ///
+    /// The result is logged and thrown, so it should not repeat what was sent: `redactor` replaces
+    /// the API key and typed text, the `input` a validation error quotes back is dropped, and
+    /// `mayEchoTyping`, for a request that carried key presses, reduces the answer to its WebDriver
+    /// error code.
+    static func describeResponseBody(_ data: Data,
+                                     redactor: SessionRedactor = SessionRedactor(),
+                                     mayEchoTyping: Bool = false) -> String {
         guard !data.isEmpty else { return "<empty response body>" }
         
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let detail = json["detail"] {
-            if let text = detail as? String {
-                return truncateForError(text)
-            }
-            return truncateForError(String(describing: detail))
+        let json = try? JSONSerialization.jsonObject(with: data)
+        let body = json as? [String: Any]
+        
+        if mayEchoTyping {
+            let code = (body?["value"] as? [String: Any])?["error"] as? String
+            return code.flatMap(webDriverErrorCode) ?? "<response to a typing request, \(data.count) bytes>"
+        }
+        
+        func describe(_ text: String) -> String {
+            // Redacted before it is cut, or the first part of a long typed text would be left. Of
+            // a very long body only the beginning is searched. Its end can hold such a first part,
+            // so as much as one can be long is dropped there.
+            let longestQuote = redactor.longestQuote
+            let searched = String(text.prefix(maxSearchedErrorLength + longestQuote))
+            let redacted = redactor.redact(searched)
+            guard searched.utf8.count < text.utf8.count else { return truncateForError(redacted) }
+            return String(redacted.dropLast(longestQuote).prefix(maxErrorDetailLength)) + "... (truncated)"
+        }
+        
+        if let detail = body?["detail"] {
+            return describe(detail as? String ?? String(describing: withoutInput(detail)))
+        }
+        if let json, let cleaned = try? JSONSerialization.data(withJSONObject: withoutInput(json)),
+           String(decoding: data, as: UTF8.self).contains("\"input\"") {
+            return describe(String(decoding: cleaned, as: UTF8.self))
         }
         
         guard let text = String(data: data, encoding: .utf8) else {
             return "<\(data.count) bytes of non-text response body>"
         }
-        return truncateForError(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return describe(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    
+    /// `json` without any `input` entry, however deep: validation errors put the request there.
+    private static func withoutInput(_ json: Any) -> Any {
+        if let object = json as? [String: Any] {
+            return object.filter { $0.key != "input" }.mapValues(withoutInput)
+        }
+        return (json as? [Any])?.map(withoutInput) ?? json
+    }
+    
+    /// `value` if it reads like a WebDriver error code ("stale element reference"), else nil.
+    private static func webDriverErrorCode(_ value: String) -> String? {
+        let isCode = value.count <= 40 && value.allSatisfy { $0 == " " || ("a"..."z").contains($0) }
+        return isCode ? value : nil
     }
     
     private static func truncateForError(_ text: String) -> String {
@@ -1814,7 +1962,9 @@ public class GptDriver {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         
-        _ = try await performRequestWithRetry(request: request)
+        _ = try await performRequestWithRetry(
+            request: request,
+            mayEchoTyping: !TypedText.events(inCommandData: command.data).isEmpty)
     }
     
     // MARK: - Screenshot Helper
@@ -1890,7 +2040,7 @@ public class GptDriver {
         }
         
         log(.info, "Assert start", metadata: [
-            "assertion": assertion,
+            "assertion": loggable(assertion),
             "maxRetries": maxRetries,
             "retryDelaySeconds": retryDelay
         ])
@@ -1898,14 +2048,14 @@ public class GptDriver {
         do {
             let results = try await _checkBulkAsync([assertion], maxRetries: maxRetries, retryDelay: retryDelay)
             guard let firstResult = results.values.first, firstResult else {
-                let message = "Failed assertion: \(assertion)"
-                log(.error, "Assert failed", metadata: ["assertion": assertion])
+                let message = "Failed assertion: \(loggable(assertion))"
+                log(.error, "Assert failed", metadata: ["assertion": loggable(assertion)])
                 try await _setSessionStatusAsync(status: "failed")
                 throw GPTDriverError.executionFailed(message)
             }
-            log(.info, "Assert passed", metadata: ["assertion": assertion])
+            log(.info, "Assert passed", metadata: ["assertion": loggable(assertion)])
         } catch {
-            log(.error, "Assert threw error", metadata: ["error": error.localizedDescription, "assertion": assertion])
+            log(.error, "Assert threw error", metadata: ["error": loggable(error), "assertion": loggable(assertion)])
             try await _setSessionStatusAsync(status: "failed")
             throw error
         }
@@ -1947,7 +2097,7 @@ public class GptDriver {
             }
 
             if !failedAssertions.isEmpty {
-                let message = "Failed assertions: \(failedAssertions.joined(separator: ", "))"
+                let message = "Failed assertions: \(failedAssertions.map(loggable).joined(separator: ", "))"
                 log(.error, "AssertBulk failed", metadata: [
                     "failedCount": failedAssertions.count
                 ])
@@ -1957,7 +2107,7 @@ public class GptDriver {
             log(.info, "AssertBulk passed", metadata: ["count": assertions.count])
         } catch {
             log(.error, "AssertBulk threw error", metadata: [
-                "error": error.localizedDescription
+                "error": loggable(error)
             ])
             try await _setSessionStatusAsync(status: "failed")
             throw error
@@ -2049,7 +2199,7 @@ public class GptDriver {
                 
                 // Some conditions failed
                 if attempt < maxRetries {
-                    let failedConditions = results.filter { !$0.value }.keys.joined(separator: ", ")
+                    let failedConditions = results.filter { !$0.value }.keys.map(loggable).joined(separator: ", ")
                     log(.info, "Check failed will retry", metadata: [
                         "attempt": attempt + 1,
                         "failedConditions": failedConditions,
@@ -2085,7 +2235,7 @@ public class GptDriver {
                 if attempt < maxRetries {
                     log(.warning, "Check error will retry", metadata: [
                         "attempt": attempt + 1,
-                        "error": error.localizedDescription,
+                        "error": loggable(error),
                         "retryDelaySeconds": retryDelay
                     ])
                     try await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
@@ -2094,7 +2244,7 @@ public class GptDriver {
                 
                 log(.error, "CheckBulk exhausted retries with error", metadata: [
                     "attempt": attempt + 1,
-                    "error": error.localizedDescription
+                    "error": loggable(error)
                 ])
                 try await _setSessionStatusAsync(status: "failed")
                 throw error

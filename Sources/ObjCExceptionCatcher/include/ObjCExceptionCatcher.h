@@ -2,6 +2,7 @@
 
 // Umbrella header (it shares the target's name); other public headers must be imported here.
 #import "GPTDMultiTouch.h"
+#import "GPTDTypingRedaction.h"
 
 NS_ASSUME_NONNULL_BEGIN
 

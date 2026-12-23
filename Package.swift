@@ -23,6 +23,9 @@ let package = Package(
             dependencies: ["ObjCExceptionCatcher"],
             linkerSettings: [
                 .linkedFramework("XCTest")
-            ])
+            ]),
+        .testTarget(
+            name: "gptd-swiftTests",
+            dependencies: ["gptd-swift", "ObjCExceptionCatcher"])
     ]
 )
