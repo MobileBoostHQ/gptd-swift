@@ -18,7 +18,7 @@ private let sdkLanguage = "Swift"
 /// from package metadata at runtime (importlib.metadata, package.json, BuildConfig); a Swift
 /// package has no runtime equivalent, so this constant is the only source, and a constant that
 /// drifts from the tag reports a version nobody shipped.
-private let sdkVersion = "1.14.0"
+private let sdkVersion = "1.15.0"
 
 /// The SDK's own identity, merged over caller metadata so neither key can be misreported.
 private let sdkIdentity = ["language": sdkLanguage, "version": sdkVersion]

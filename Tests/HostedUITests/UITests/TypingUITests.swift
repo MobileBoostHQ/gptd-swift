@@ -159,6 +159,10 @@ final class TypingUITests: XCTestCase {
         plainField.tap()
         StubServer.executeReplies = [StubServer.typing(plainText + "x\u{E003}", status: "success")]
         try driver.execute("Fill the plain field \(marker)")
+        // iOS 27 can report the old value for a moment after the last key, also without the SDK.
+        // Not an XCTest expectation, because that would write the text into an activity name.
+        let deadline = Date().addingTimeInterval(5)
+        while plainField.value as? String != plainText, Date() < deadline { usleep(200_000) }
         XCTAssertEqual(plainField.value as? String, plainText)
 
         secureField.tap()
